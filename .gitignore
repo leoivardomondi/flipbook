@@ -1,0 +1,21 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Local tooling and QA artifacts
+.codex/
+.chrome-*/
+qa-screenshots/
+qa-scripts/
+
+# Local runtime data and configuration
+storage/
+
+# Generated deployment archives and local exports
+*.zip
+*.csv

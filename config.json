@@ -1,0 +1,18 @@
+{
+  "host": "localhost",
+  "user": "root",
+  "password": "",
+  "database": "flipbook_app",
+  "storagePath": "./storage",
+  "ssoEnabled": false,
+  "biolinksUrl": "",
+  "biolinksApiKey": "",
+  "appApiKey": "",
+  "ssoSwitchLinksEnabled": false,
+  "googleFontsEnabled": true,
+  "googleFontsApiKey": "",
+  "adobeFontsProjectId": "",
+  "nvidiaOcrEnabled": false,
+  "nvidiaOcrEndpoint": "https://ai.api.nvidia.com/v1/cv/nvidia/nemotron-ocr-v1",
+  "nvidiaOcrModel": "nvidia/nemotron-ocr-v1"
+}

@@ -1,0 +1,106 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: Arial, Helvetica, "Roboto", sans-serif;
+  --font-mono: Arial, Helvetica, "Roboto", sans-serif;
+}
+
+@layer base {
+  :root {
+    --brand: #0ea5e9;
+    --brand-strong: #0284c7;
+    --ink: #0f172a;
+    --surface: #ffffff;
+    --surface-muted: #f6f8fb;
+  }
+
+  html {
+    font-family: Arial, Helvetica, "Roboto", sans-serif;
+    color: rgb(0, 0, 0);
+  }
+
+  body {
+    @apply font-sans antialiased overflow-x-hidden overflow-y-auto;
+    color: rgb(49, 54, 62);
+    background:
+      radial-gradient(1200px 600px at -10% -10%, #e7f4ff 0%, transparent 60%),
+      radial-gradient(900px 500px at 110% 0%, #e6fbf3 0%, transparent 55%),
+      #f6f8fb;
+  }
+}
+
+body.viewer-lock {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.viewer-shell {
+  height: 100vh;
+  min-height: 100vh;
+  max-height: 100vh;
+}
+
+@supports (height: 100dvh) {
+  .viewer-shell {
+    height: 100dvh;
+    min-height: 100dvh;
+    max-height: 100dvh;
+  }
+}
+
+.viewer-mobile-bottom-nav {
+  min-height: calc(3.75rem + env(safe-area-inset-bottom, 0px));
+  padding-top: 0.25rem;
+  padding-bottom: max(0.25rem, env(safe-area-inset-bottom, 0px));
+}
+
+@keyframes shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+/* FlipBook specific styles */
+.flip-book {
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+}
+
+.page {
+  background-color: #ffffff;
+}
+
+.page-content {
+  box-shadow: inset 3px 0 10px -5px rgba(0, 0, 0, 0.05);
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 10px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Hide UI in fullscreen */
+:fullscreen header, :fullscreen footer {
+  display: none;
+}
+
+:fullscreen main {
+  height: 100vh;
+  padding: 0;
+}

@@ -1,0 +1,3397 @@
+import express from "express";
+import { createServer as createViteServer } from "vite";
+import mysql from "mysql2/promise";
+import path from "path";
+import fs from "fs";
+import { randomUUID } from "crypto";
+import { fileURLToPath } from "url";
+import sharp from "sharp";
+import bcrypt from "bcrypt";
+import dotenv from "dotenv";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = path.join(__dirname, "config.json");
+dotenv.config({ path: path.join(__dirname, ".env.local") });
+dotenv.config({ path: path.join(__dirname, ".env") });
+const VIEWER_PRESENCE_WINDOW_SECONDS = 30;
+const ADMIN_PRESENCE_WINDOW_SECONDS = 30 * 60;
+const MAX_PRESENCE_WINDOW_SECONDS = 24 * 60 * 60;
+const SUPERADMIN_EMAIL = "leoivardomondi@seamlessqrcode.com";
+const LOCAL_DEV_EMAIL = "local-dev@flipbook.test";
+const USER_ROLES = ["user", "admin", "superadmin"] as const;
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_SALT_ROUNDS = 12;
+const DEFAULT_SEAMLESS_QRCODE_URL = "https://app.seamlessqrcode.com";
+const DEFAULT_SSO_WEBSITE_ID = "flipbook";
+const PLAN_FLIPBOOK_LIMITS: Record<string, number> = {
+  basic: 2,
+  standard: 6,
+  premium: 12
+};
+type UserRole = typeof USER_ROLES[number];
+
+let pool: mysql.Pool | null = null;
+const presenceMap = new Map<string, Map<string, number>>();
+const pageBackfillJobs = new Set<string>();
+type SsoAuditStatus = "success" | "invalid" | "error" | "missing_token" | "invalid_key" | "missing_email";
+type SsoAuditEntry = {
+  ts: number;
+  status: SsoAuditStatus;
+  tokenLen?: number;
+  tokenPrefix?: string;
+  emailMasked?: string;
+  externalId?: string;
+  verifyStatus?: number;
+  verifyOk?: boolean;
+  error?: string;
+  sourceIp?: string;
+};
+type PendingSsoLogin = {
+  createdAt: number;
+  provider: "seamlessqrcode";
+  user: {
+    id: number;
+    email: string;
+    name?: string;
+    role?: string;
+    authSource?: string | null;
+    planId?: string | null;
+    planName?: string | null;
+    maxFlipbooks?: number | null;
+    flipbooksLimit?: number | null;
+    editPdfDirectly?: boolean;
+  };
+};
+const ssoAudit: SsoAuditEntry[] = [];
+const MAX_SSO_AUDIT = 50;
+const pendingSsoLogins = new Map<string, PendingSsoLogin>();
+const SSO_LOGIN_TTL_MS = 5 * 60 * 1000;
+const PAGE_VARIANT_WIDTHS = [720, 1080, 1440, 1920] as const;
+const PAGE_IMAGE_QUALITY = 82;
+const NVIDIA_OCR_DEFAULT_MODEL = "nvidia/nemotron-ocr-v1";
+const NVIDIA_OCR_DEFAULT_ENDPOINT = "https://ai.api.nvidia.com/v1/cv/nvidia/nemotron-ocr-v1";
+const NVIDIA_OCR_TIMEOUT_MS = 60_000;
+const NVIDIA_OCR_MAX_IMAGES = 24;
+const NVIDIA_OCR_DIRECT_IMAGE_BASE64_LIMIT = 180_000;
+const NVIDIA_OCR_MERGE_LEVELS = ["word", "sentence", "paragraph"] as const;
+const GOOGLE_FONTS_API_URL = "https://www.googleapis.com/webfonts/v1/webfonts";
+const GOOGLE_FONTS_CACHE_MS = 6 * 60 * 60 * 1000;
+const FALLBACK_FONT_CATALOG = [
+  "Arial",
+  "Helvetica",
+  "Verdana",
+  "Times New Roman",
+  "Georgia",
+  "Courier New",
+  "Impact",
+  "Roboto",
+  "Open Sans",
+  "Montserrat",
+  "Lato",
+  "Poppins",
+  "Oswald",
+  "Raleway",
+  "Playfair Display",
+  "Bebas Neue",
+  "Anton",
+  "Inter",
+  "Nunito",
+  "Merriweather",
+  "Source Sans 3",
+  "Source Serif 4"
+].map((family) => ({
+  family,
+  category: family.includes("Times") || family.includes("Georgia") || family.includes("Serif") || family.includes("Merriweather") || family.includes("Playfair")
+    ? "serif"
+    : family.includes("Courier")
+    ? "monospace"
+    : "sans-serif",
+  source: family === "Arial" || family === "Helvetica" || family === "Verdana" || family === "Times New Roman" || family === "Georgia" || family === "Courier New" || family === "Impact"
+    ? "system"
+    : "google"
+}));
+type NvidiaOcrMergeLevel = typeof NVIDIA_OCR_MERGE_LEVELS[number];
+
+type FontCatalogItem = {
+  family: string;
+  category?: string;
+  variants?: string[];
+  source: "system" | "google" | "uploaded";
+};
+
+let googleFontsCache: { apiKey: string; fetchedAt: number; fonts: FontCatalogItem[] } | null = null;
+
+type PageVariant = {
+  width: number;
+  height: number;
+  format: "webp";
+  filename: string;
+  bytes: number;
+};
+
+type StoredPage = {
+  filename?: string;
+  width?: number | null;
+  height?: number | null;
+  variants?: PageVariant[];
+};
+
+type NvidiaOcrInputPage = {
+  dataUrl: string;
+  width?: number | null;
+  height?: number | null;
+};
+
+type OcrPoint = {
+  x: number;
+  y: number;
+};
+
+type OcrDetection = {
+  text: string;
+  confidence: number | null;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  polygon: OcrPoint[];
+  source: "nvidia-nemotron-ocr-v1";
+};
+
+type MenuTextEdit = {
+  id?: string;
+  pageIndex: number;
+  originalText?: string;
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  align?: "left" | "center" | "right";
+  color?: string;
+  backgroundColor?: string;
+  fontWeight?: number;
+  fontFamily?: string;
+  fontSize?: number;
+  detectedFontFamily?: string;
+  detectedFontSize?: number;
+  sourcePageWidth?: number;
+  sourcePageHeight?: number;
+  type?: "name" | "price" | "other";
+};
+
+function maskEmail(email?: string) {
+  if (!email) return "";
+  const [name, domain] = email.split("@");
+  if (!domain) return email;
+  const prefix = name.slice(0, 2);
+  return `${prefix}${"*".repeat(Math.max(0, name.length - 2))}@${domain}`;
+}
+
+function pushSsoAudit(entry: SsoAuditEntry) {
+  ssoAudit.push(entry);
+  if (ssoAudit.length > MAX_SSO_AUDIT) {
+    ssoAudit.shift();
+  }
+}
+
+function prunePendingSsoLogins() {
+  const now = Date.now();
+  for (const [token, session] of pendingSsoLogins.entries()) {
+    if (now - session.createdAt > SSO_LOGIN_TTL_MS) {
+      pendingSsoLogins.delete(token);
+    }
+  }
+}
+
+function clampPresenceWindowSeconds(value: unknown, fallbackSeconds: number) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallbackSeconds;
+  return Math.max(5, Math.min(MAX_PRESENCE_WINDOW_SECONDS, Math.round(parsed)));
+}
+
+function normalizeBooleanFlag(value: unknown, fallback = false) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(normalized)) return true;
+    if (["0", "false", "no", "off"].includes(normalized)) return false;
+  }
+  return fallback;
+}
+
+function maskSecret(value?: string) {
+  const secret = (value || "").trim();
+  if (!secret) return "";
+  if (secret.length <= 8) return `${secret.slice(0, 2)}...`;
+  return `${secret.slice(0, 4)}...${secret.slice(-4)}`;
+}
+
+function applySecretUpdate(config: any, key: string, value: unknown, clearFlag?: unknown) {
+  if (normalizeBooleanFlag(clearFlag)) {
+    config[key] = "";
+    return;
+  }
+  if (typeof value === "string" && value.trim()) {
+    config[key] = value.trim();
+  }
+}
+
+function getConfigString(config: any, key: string, fallback = "") {
+  return typeof config?.[key] === "string" ? config[key] : fallback;
+}
+
+function getPublicSsoLoginConfig(config: any) {
+  const providerUrl = (
+    getConfigString(config, "biolinksUrl") ||
+    process.env.SEAMLESS_QRCODE_URL ||
+    DEFAULT_SEAMLESS_QRCODE_URL
+  ).trim().replace(/\/+$/, "");
+  const websiteId = (
+    getConfigString(config, "ssoWebsiteId") ||
+    process.env.SEAMLESS_QRCODE_WEBSITE_ID ||
+    DEFAULT_SSO_WEBSITE_ID
+  ).trim() || DEFAULT_SSO_WEBSITE_ID;
+  const redirect = (getConfigString(config, "ssoRedirect", "dashboard").trim() || "dashboard");
+  const explicitLoginUrl = getConfigString(config, "ssoLoginUrl").trim();
+  const loginUrl = explicitLoginUrl ||
+    `${providerUrl}/sso/switch?to=${encodeURIComponent(websiteId)}&redirect=${encodeURIComponent(redirect)}`;
+
+  return {
+    enabled: true,
+    configured: normalizeBooleanFlag(config?.ssoEnabled, false),
+    loginUrl,
+    providerUrl,
+    websiteId,
+    redirect
+  };
+}
+
+function getNvidiaOcrConfig() {
+  const config = loadConfig() || {};
+  const endpointFromConfig =
+    typeof config.nvidiaOcrEndpoint === "string" ? config.nvidiaOcrEndpoint.trim() : "";
+  const endpointFromEnv =
+    process.env.NVIDIA_OCR_ENDPOINT?.trim() ||
+    process.env.NVIDIA_NIM_OCR_ENDPOINT?.trim() ||
+    "";
+  const endpoint = (endpointFromEnv || endpointFromConfig || NVIDIA_OCR_DEFAULT_ENDPOINT).replace(/\/+$/, "");
+  const apiKey =
+    process.env.NVIDIA_OCR_API_KEY?.trim() ||
+    process.env.NVIDIA_NIM_API_KEY?.trim() ||
+    process.env.NVIDIA_API_KEY?.trim() ||
+    (typeof config.nvidiaOcrApiKey === "string" ? config.nvidiaOcrApiKey.trim() : "");
+  const model =
+    process.env.NVIDIA_OCR_MODEL?.trim() ||
+    (typeof config.nvidiaOcrModel === "string" ? config.nvidiaOcrModel.trim() : "") ||
+    NVIDIA_OCR_DEFAULT_MODEL;
+  const hasExplicitEndpoint = Boolean(endpointFromEnv || endpointFromConfig);
+  const enabledByEnv =
+    process.env.NVIDIA_OCR_ENABLED !== undefined
+      ? normalizeBooleanFlag(process.env.NVIDIA_OCR_ENABLED)
+      : undefined;
+  const enabledByConfig =
+    config.nvidiaOcrEnabled !== undefined
+      ? normalizeBooleanFlag(config.nvidiaOcrEnabled)
+      : undefined;
+  const enabled = enabledByEnv ?? enabledByConfig ?? hasExplicitEndpoint;
+
+  return {
+    enabled,
+    endpoint,
+    apiKey,
+    hasApiKey: Boolean(apiKey),
+    model
+  };
+}
+
+function normalizeOcrMergeLevel(value: unknown): NvidiaOcrMergeLevel {
+  return NVIDIA_OCR_MERGE_LEVELS.includes(value as NvidiaOcrMergeLevel)
+    ? value as NvidiaOcrMergeLevel
+    : "word";
+}
+
+function clampNumber(value: number, min: number, max: number) {
+  return Math.min(Math.max(value, min), max);
+}
+
+function isSupportedOcrDataUrl(value: unknown) {
+  return typeof value === "string" && /^data:image\/(?:png|jpe?g);base64,[a-z0-9+/=\r\n]+$/i.test(value);
+}
+
+function getDataUrlBase64Length(dataUrl: string) {
+  const commaIndex = dataUrl.indexOf(",");
+  return commaIndex >= 0 ? dataUrl.slice(commaIndex + 1).replace(/\s/g, "").length : 0;
+}
+
+function isHostedNvidiaOcrEndpoint(endpoint: string) {
+  return /^https:\/\/ai\.api\.nvidia\.com\/v1\/cv\//i.test(endpoint);
+}
+
+function getNvidiaOcrInvokeUrl(endpoint: string) {
+  const normalized = endpoint.replace(/\/+$/, "");
+  if (/\/v1\/infer$/i.test(normalized) || /\/v1\/cv\/[^/]+\/[^/]+$/i.test(normalized)) {
+    return normalized;
+  }
+  return `${normalized}/v1/infer`;
+}
+
+async function prepareHostedNvidiaOcrPage(page: NvidiaOcrInputPage, index: number): Promise<NvidiaOcrInputPage> {
+  if (getDataUrlBase64Length(page.dataUrl) <= NVIDIA_OCR_DIRECT_IMAGE_BASE64_LIMIT) {
+    return page;
+  }
+
+  const decoded = decodeDataUrlImage(page.dataUrl);
+  const metadata = await sharp(decoded.buffer).metadata();
+  const sourceWidth = Math.max(1, metadata.width || Number(page.width) || 1600);
+  const candidateWidths = Array.from(
+    new Set(
+      [Math.min(sourceWidth, 1600), 1400, 1200, 1000, 850, 720, 600, 480, 360]
+        .map((width) => Math.round(width))
+        .filter((width) => width > 0 && width <= sourceWidth)
+    )
+  );
+  const candidateQualities = [82, 74, 66, 58, 50, 42, 34, 28];
+
+  for (const width of candidateWidths) {
+    for (const quality of candidateQualities) {
+      const { data, info } = await sharp(decoded.buffer)
+        .rotate()
+        .resize({ width, withoutEnlargement: true })
+        .jpeg({ quality, mozjpeg: true })
+        .toBuffer({ resolveWithObject: true });
+      const encoded = data.toString("base64");
+      if (encoded.length <= NVIDIA_OCR_DIRECT_IMAGE_BASE64_LIMIT) {
+        return {
+          ...page,
+          dataUrl: `data:image/jpeg;base64,${encoded}`,
+          width: info.width,
+          height: info.height
+        };
+      }
+    }
+  }
+
+  const error = new Error(
+    `Page ${index + 1} is too large for NVIDIA hosted OCR direct upload. Use a local NIM endpoint or NVIDIA's NVCF assets API for this image.`
+  );
+  (error as any).statusCode = 413;
+  throw error;
+}
+
+function normalizeOcrCoordinate(value: unknown, dimension?: number | null) {
+  const numberValue = Number(value);
+  if (!Number.isFinite(numberValue)) return 0;
+  if (numberValue > 1 && dimension && dimension > 1) {
+    return clampNumber(numberValue / dimension, 0, 1);
+  }
+  return clampNumber(numberValue, 0, 1);
+}
+
+function normalizeNvidiaOcrDetection(detection: any, page?: NvidiaOcrInputPage): OcrDetection | null {
+  const prediction = detection?.text_prediction || {};
+  const text = typeof prediction.text === "string" ? prediction.text.trim() : "";
+  if (!text) return null;
+
+  const rawPoints = Array.isArray(detection?.bounding_box?.points)
+    ? detection.bounding_box.points
+    : [];
+  if (rawPoints.length === 0) return null;
+
+  const polygon = rawPoints.map((point: any) => ({
+    x: normalizeOcrCoordinate(point?.x, page?.width),
+    y: normalizeOcrCoordinate(point?.y, page?.height)
+  }));
+  const xs = polygon.map((point) => point.x);
+  const ys = polygon.map((point) => point.y);
+  const minX = Math.min(...xs);
+  const minY = Math.min(...ys);
+  const maxX = Math.max(...xs);
+  const maxY = Math.max(...ys);
+
+  return {
+    text,
+    confidence: Number.isFinite(Number(prediction.confidence)) ? Number(prediction.confidence) : null,
+    x: minX,
+    y: minY,
+    w: Math.max(0, maxX - minX),
+    h: Math.max(0, maxY - minY),
+    polygon,
+    source: "nvidia-nemotron-ocr-v1"
+  };
+}
+
+async function getFontCatalog(query = "", limit = 600) {
+  const config = loadConfig() || {};
+  const apiKey = (getConfigString(config, "googleFontsApiKey") || process.env.GOOGLE_FONTS_API_KEY || "").trim();
+  const googleEnabled = config.googleFontsEnabled !== undefined
+    ? normalizeBooleanFlag(config.googleFontsEnabled)
+    : Boolean(apiKey);
+  const normalizedQuery = query.trim().toLowerCase();
+  const maxItems = clampNumber(Number(limit) || 600, 20, 1500);
+
+  let fonts: FontCatalogItem[] = FALLBACK_FONT_CATALOG as FontCatalogItem[];
+  let source: "fallback" | "google" = "fallback";
+  let warning = "";
+
+  if (googleEnabled && apiKey) {
+    try {
+      const now = Date.now();
+      if (!googleFontsCache || googleFontsCache.apiKey !== apiKey || now - googleFontsCache.fetchedAt > GOOGLE_FONTS_CACHE_MS) {
+        const response = await fetch(`${GOOGLE_FONTS_API_URL}?sort=popularity&key=${encodeURIComponent(apiKey)}`);
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(payload?.error?.message || `Google Fonts request failed with status ${response.status}`);
+        }
+        const items = Array.isArray(payload?.items) ? payload.items : [];
+        googleFontsCache = {
+          apiKey,
+          fetchedAt: now,
+          fonts: items
+            .map((item: any): FontCatalogItem | null => {
+              const family = typeof item?.family === "string" ? item.family.trim() : "";
+              if (!family) return null;
+              return {
+                family,
+                category: typeof item?.category === "string" ? item.category : undefined,
+                variants: Array.isArray(item?.variants) ? item.variants.slice(0, 16) : undefined,
+                source: "google"
+              };
+            })
+            .filter(Boolean) as FontCatalogItem[]
+        };
+      }
+      fonts = [
+        ...(FALLBACK_FONT_CATALOG as FontCatalogItem[]),
+        ...googleFontsCache.fonts.filter((font) =>
+          !(FALLBACK_FONT_CATALOG as FontCatalogItem[]).some((fallback) => fallback.family.toLowerCase() === font.family.toLowerCase())
+        )
+      ];
+      source = "google";
+    } catch (err: any) {
+      warning = err?.message || "Google Fonts catalog could not be loaded.";
+    }
+  }
+
+  const filtered = normalizedQuery
+    ? fonts.filter((font) => font.family.toLowerCase().includes(normalizedQuery))
+    : fonts;
+
+  return {
+    source,
+    warning,
+    hasGoogleFontsApiKey: Boolean(apiKey),
+    googleFontsEnabled: googleEnabled,
+    adobeFontsProjectId: getConfigString(config, "adobeFontsProjectId") || process.env.ADOBE_FONTS_PROJECT_ID || "",
+    fonts: filtered.slice(0, maxItems),
+    total: filtered.length
+  };
+}
+
+async function runNvidiaOcr(pages: NvidiaOcrInputPage[], mergeLevel: NvidiaOcrMergeLevel) {
+  const ocrConfig = getNvidiaOcrConfig();
+  if (!ocrConfig.enabled) {
+    const error = new Error("NVIDIA OCR is not configured");
+    (error as any).statusCode = 503;
+    throw error;
+  }
+  const invokeUrl = getNvidiaOcrInvokeUrl(ocrConfig.endpoint);
+  const hostedEndpoint = isHostedNvidiaOcrEndpoint(invokeUrl);
+  if (hostedEndpoint && !ocrConfig.apiKey) {
+    const error = new Error("NVIDIA hosted OCR requires NVIDIA_OCR_API_KEY or NVIDIA_API_KEY.");
+    (error as any).statusCode = 503;
+    throw error;
+  }
+  const preparedPages = hostedEndpoint
+    ? await Promise.all(pages.map((page, index) => prepareHostedNvidiaOcrPage(page, index)))
+    : pages;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), NVIDIA_OCR_TIMEOUT_MS);
+  try {
+    const response = await fetch(invokeUrl, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "Content-Type": "application/json",
+        ...(ocrConfig.apiKey ? { Authorization: `Bearer ${ocrConfig.apiKey}` } : {})
+      },
+      body: JSON.stringify({
+        input: preparedPages.map((page) => ({
+          type: "image_url",
+          url: page.dataUrl
+        })),
+        merge_levels: preparedPages.map(() => mergeLevel)
+      }),
+      signal: controller.signal
+    });
+
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      const message =
+        payload?.error ||
+        payload?.detail ||
+        `NVIDIA OCR request failed with status ${response.status}`;
+      const error = new Error(message);
+      (error as any).statusCode = response.status;
+      throw error;
+    }
+
+    const resultPages = Array.isArray(payload?.data) ? payload.data : [];
+    return {
+      model: ocrConfig.model,
+      mergeLevel,
+      pages: preparedPages.map((page, index) => {
+        const result = resultPages.find((item: any) => Number(item?.index) === index) || resultPages[index] || {};
+        const detections = Array.isArray(result?.text_detections)
+          ? result.text_detections
+              .map((detection: any) => normalizeNvidiaOcrDetection(detection, page))
+              .filter(Boolean)
+          : [];
+        return {
+          index,
+          text: detections.map((detection: OcrDetection) => detection.text).join(" "),
+          detections
+        };
+      }),
+      usage: payload?.usage || null
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function decodeDataUrlImage(dataUrl: string) {
+  const match = dataUrl.match(/^data:image\/([a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) {
+    throw new Error("Invalid page image data");
+  }
+  return {
+    extension: match[1].toLowerCase() === "jpeg" ? "jpg" : match[1].toLowerCase(),
+    buffer: Buffer.from(match[2], "base64")
+  };
+}
+
+async function createOptimizedVariants(bookDir: string, index: number, buffer: Buffer, widthHint?: unknown, heightHint?: unknown) {
+  const image = sharp(buffer, { limitInputPixels: false }).rotate();
+  const metadata = await image.metadata();
+  const sourceWidth = Number(widthHint) || metadata.width || null;
+  const sourceHeight = Number(heightHint) || metadata.height || null;
+  const variants: PageVariant[] = [];
+  const sourceResizeWidth = sourceWidth ? Math.max(1, Math.round(sourceWidth)) : null;
+
+  const widths = PAGE_VARIANT_WIDTHS.filter((width) => !sourceResizeWidth || width < sourceResizeWidth);
+  const targetWidths = [...widths, sourceResizeWidth || PAGE_VARIANT_WIDTHS[PAGE_VARIANT_WIDTHS.length - 1]]
+    .filter((width, position, all) => Number.isFinite(width) && all.indexOf(width) === position)
+    .slice(0, PAGE_VARIANT_WIDTHS.length);
+
+  for (const width of targetWidths) {
+    const variantFilename = `${index}-${width}.webp`;
+    const variantPath = path.join(bookDir, variantFilename);
+    const output = await sharp(buffer, { limitInputPixels: false })
+      .rotate()
+      .resize({ width: Number(width), withoutEnlargement: true })
+      .webp({ quality: PAGE_IMAGE_QUALITY, effort: 4 })
+      .toBuffer({ resolveWithObject: true });
+
+    fs.writeFileSync(variantPath, output.data);
+    variants.push({
+      width: output.info.width,
+      height: output.info.height,
+      format: "webp",
+      filename: variantFilename,
+      bytes: output.info.size
+    });
+  }
+
+  return { sourceWidth, sourceHeight, variants };
+}
+
+async function writeOptimizedPageVariants(bookDir: string, index: number, page: any): Promise<StoredPage> {
+  const { extension, buffer } = decodeDataUrlImage(String(page.dataUrl || ""));
+  const originalFilename = `${index}.original.${extension === "jpg" ? "jpg" : "png"}`;
+  fs.writeFileSync(path.join(bookDir, originalFilename), buffer);
+
+  const { sourceWidth, sourceHeight, variants } = await createOptimizedVariants(
+    bookDir,
+    index,
+    buffer,
+    page.width,
+    page.height
+  );
+
+  return {
+    filename: variants[variants.length - 1]?.filename || originalFilename,
+    width: sourceWidth,
+    height: sourceHeight,
+    variants
+  };
+}
+
+async function writeOptimizedPageSet(bookDir: string, pages: any[]): Promise<StoredPage[]> {
+  const pageData: StoredPage[] = [];
+  for (let index = 0; index < pages.length; index++) {
+    pageData.push(await writeOptimizedPageVariants(bookDir, index, pages[index]));
+  }
+  fs.writeFileSync(path.join(bookDir, "pages.json"), JSON.stringify(pageData));
+  return pageData;
+}
+
+function replaceDirectoryContents(sourceDir: string, targetDir: string) {
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+
+  for (const file of fs.readdirSync(targetDir)) {
+    fs.rmSync(path.join(targetDir, file), { recursive: true, force: true });
+  }
+
+  for (const file of fs.readdirSync(sourceDir)) {
+    fs.renameSync(path.join(sourceDir, file), path.join(targetDir, file));
+  }
+}
+
+async function backfillStoredPageVariants(bookDir: string, pages: StoredPage[]) {
+  let changed = false;
+  const nextPages: StoredPage[] = [];
+
+  for (let index = 0; index < pages.length; index++) {
+    const page = pages[index] || {};
+    if (Array.isArray(page.variants) && page.variants.length > 0) {
+      nextPages.push(page);
+      continue;
+    }
+
+    const sourcePath = page.filename && fs.existsSync(path.join(bookDir, page.filename))
+      ? path.join(bookDir, page.filename)
+      : pickStoredPageFile(bookDir, String(index));
+
+    if (!sourcePath || !fs.existsSync(sourcePath)) {
+      nextPages.push(page);
+      continue;
+    }
+
+    try {
+      const buffer = fs.readFileSync(sourcePath);
+      const { sourceWidth, sourceHeight, variants } = await createOptimizedVariants(
+        bookDir,
+        index,
+        buffer,
+        page.width,
+        page.height
+      );
+      nextPages.push({
+        ...page,
+        filename: variants[variants.length - 1]?.filename || page.filename,
+        width: page.width || sourceWidth,
+        height: page.height || sourceHeight,
+        variants
+      });
+      changed = true;
+    } catch (err) {
+      console.warn(`[Storage] Failed to optimize page ${index} in ${bookDir}:`, err);
+      nextPages.push(page);
+    }
+  }
+
+  if (changed) {
+    fs.writeFileSync(path.join(bookDir, "pages.json"), JSON.stringify(nextPages));
+  }
+
+  return { pages: nextPages, changed };
+}
+
+function scheduleStoredPageBackfill(bookId: string, bookDir: string, pages: StoredPage[], db: mysql.Pool) {
+  const needsBackfill = pages.some((page) => !Array.isArray(page?.variants) || page.variants.length === 0);
+  if (!needsBackfill || pageBackfillJobs.has(bookId)) return;
+
+  pageBackfillJobs.add(bookId);
+  setTimeout(() => {
+    backfillStoredPageVariants(bookDir, pages)
+      .then(async (backfilled) => {
+        if (!backfilled.changed) return;
+        await db.execute("UPDATE flipbooks SET pages_json = ?, updated_at = updated_at WHERE id = ?", [
+          JSON.stringify(backfilled.pages),
+          bookId
+        ]);
+      })
+      .catch((err) => {
+        console.warn(`[Storage] Background page optimization failed for ${bookId}:`, err);
+      })
+      .finally(() => {
+        pageBackfillJobs.delete(bookId);
+      });
+  }, 0);
+}
+
+function pickStoredPageFile(bookDir: string, page: string, requestedWidth?: unknown) {
+  const pageIndex = Number.parseInt(page, 10);
+  const width = Number(requestedWidth);
+  const metadataPath = path.join(bookDir, "pages.json");
+  if (Number.isInteger(pageIndex) && fs.existsSync(metadataPath)) {
+    try {
+      const pages = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as StoredPage[];
+      const pageMeta = pages[pageIndex];
+      const variants = Array.isArray(pageMeta?.variants) ? [...pageMeta.variants] : [];
+      if (variants.length > 0) {
+        variants.sort((a, b) => a.width - b.width);
+        const selected = Number.isFinite(width)
+          ? variants.find((variant) => variant.width >= width) || variants[variants.length - 1]
+          : variants[variants.length - 1];
+        const selectedPath = path.join(bookDir, selected.filename);
+        if (fs.existsSync(selectedPath)) return selectedPath;
+      }
+      if (pageMeta?.filename) {
+        const originalPath = path.join(bookDir, pageMeta.filename);
+        if (fs.existsSync(originalPath)) return originalPath;
+      }
+    } catch (err) {
+      console.warn(`[Storage] Failed to read page metadata for ${bookDir}:`, err);
+    }
+  }
+
+  const pagePath = path.join(bookDir, `${page}`);
+  return [".webp", ".jpg", ".jpeg", ".png"]
+    .map((ext) => `${pagePath}${ext}`)
+    .find((candidate) => fs.existsSync(candidate));
+}
+
+function escapePdfText(value: string) {
+  return value.replace(/[\\()]/g, "\\$&").replace(/[\r\n]+/g, " ");
+}
+
+function formatPdfNumber(value: number) {
+  if (!Number.isFinite(value)) return "0";
+  return Number(value.toFixed(3)).toString();
+}
+
+function parseHexColor(value: unknown, fallback: [number, number, number]): [number, number, number] {
+  if (typeof value !== "string") return fallback;
+  const normalized = value.trim().replace(/^#/, "");
+  const expanded = normalized.length === 3
+    ? normalized.split("").map((char) => `${char}${char}`).join("")
+    : normalized;
+  if (!/^[0-9a-f]{6}$/i.test(expanded)) return fallback;
+  return [
+    parseInt(expanded.slice(0, 2), 16) / 255,
+    parseInt(expanded.slice(2, 4), 16) / 255,
+    parseInt(expanded.slice(4, 6), 16) / 255
+  ];
+}
+
+function estimatePdfTextWidth(text: string, fontSize: number, fontFamily?: string) {
+  const family = (fontFamily || "").toLowerCase();
+  const widthFactor =
+    family.includes("courier") || family.includes("mono")
+      ? 0.6
+      : family.includes("times") || family.includes("georgia") || family.includes("serif")
+      ? 0.5
+      : family.includes("impact")
+      ? 0.62
+      : 0.54;
+  return text.length * fontSize * widthFactor;
+}
+
+function getPdfTextEditFontResource(edit: MenuTextEdit) {
+  const family = (edit.fontFamily || "").toLowerCase();
+  const fontWeight = Number(edit.fontWeight) || (edit.type === "price" ? 700 : 500);
+  if (family.includes("courier") || family.includes("mono")) {
+    return fontWeight >= 700 ? "F6" : "F5";
+  }
+  if (family.includes("times") || family.includes("georgia") || family.includes("serif")) {
+    return fontWeight >= 700 ? "F4" : "F3";
+  }
+  return fontWeight >= 700 ? "F2" : "F1";
+}
+
+function buildPdfTextEditCommands(edits: MenuTextEdit[], pageIndex: number, width: number, height: number) {
+  const pageEdits = edits.filter((edit) => edit.pageIndex === pageIndex && edit.text?.trim());
+  if (pageEdits.length === 0) return "";
+
+  const commands: string[] = [];
+  for (const edit of pageEdits) {
+    const x = clampNumber(Number(edit.x) || 0, 0, 1) * width;
+    const yTop = clampNumber(Number(edit.y) || 0, 0, 1) * height;
+    const boxWidth = clampNumber(Number(edit.w) || 0, 0, 1) * width;
+    const boxHeight = clampNumber(Number(edit.h) || 0, 0, 1) * height;
+    if (boxWidth <= 1 || boxHeight <= 1) continue;
+
+    const y = height - yTop - boxHeight;
+    const background = parseHexColor(edit.backgroundColor || "#ffffff", [1, 1, 1]);
+    const color = parseHexColor(edit.color || "#111827", [0.067, 0.094, 0.153]);
+    const text = edit.text.trim();
+    const padding = Math.max(1.5, Math.min(boxWidth, boxHeight) * 0.08);
+    const fittedFontSize = Math.max(
+      4,
+      Math.min(boxHeight * 0.72, (boxWidth - padding * 2) / Math.max(1, text.length * 0.54))
+    );
+    const explicitFontSize = Number(edit.fontSize);
+    const sourcePageHeight = Number(edit.sourcePageHeight);
+    const scaledFontSize =
+      Number.isFinite(explicitFontSize) && explicitFontSize > 0
+        ? sourcePageHeight > 0
+          ? explicitFontSize * height / sourcePageHeight
+          : explicitFontSize
+        : 0;
+    const fontSize = scaledFontSize > 0
+      ? Math.max(4, Math.min(scaledFontSize, boxHeight * 0.92))
+      : fittedFontSize;
+    const textWidth = estimatePdfTextWidth(text, fontSize, edit.fontFamily);
+    const align = edit.align || (edit.type === "price" ? "right" : "left");
+    const textX =
+      align === "right"
+        ? x + boxWidth - padding - textWidth
+        : align === "center"
+        ? x + (boxWidth - textWidth) / 2
+        : x + padding;
+    const textY = y + Math.max(fontSize * 0.28, (boxHeight - fontSize) / 2);
+    const fontResource = getPdfTextEditFontResource(edit);
+
+    commands.push([
+      "q",
+      `${formatPdfNumber(background[0])} ${formatPdfNumber(background[1])} ${formatPdfNumber(background[2])} rg`,
+      `${formatPdfNumber(x)} ${formatPdfNumber(y)} ${formatPdfNumber(boxWidth)} ${formatPdfNumber(boxHeight)} re f`,
+      "Q",
+      "BT",
+      `/${fontResource} ${formatPdfNumber(fontSize)} Tf`,
+      `${formatPdfNumber(color[0])} ${formatPdfNumber(color[1])} ${formatPdfNumber(color[2])} rg`,
+      `${formatPdfNumber(textX)} ${formatPdfNumber(textY)} Td`,
+      `(${escapePdfText(text)}) Tj`,
+      "ET"
+    ].join("\n"));
+  }
+
+  return commands.length ? `${commands.join("\n")}\n` : "";
+}
+
+function sanitizeDownloadFilename(value?: string) {
+  const clean = (value || "flipbook").trim().replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "");
+  return `${clean || "flipbook"}.pdf`;
+}
+
+function pickPdfSourcePageFile(bookDir: string, index: number) {
+  const originalBase = path.join(bookDir, `${index}.original`);
+  const original = [".jpg", ".jpeg", ".png", ".webp"]
+    .map((ext) => `${originalBase}${ext}`)
+    .find((candidate) => fs.existsSync(candidate));
+  return original || pickStoredPageFile(bookDir, String(index));
+}
+
+async function createDownloadPdf(bookDir: string, pages: StoredPage[], title: string, textEdits: MenuTextEdit[] = []) {
+  const objects: Buffer[] = [Buffer.alloc(0)];
+  const pageObjectNumbers: number[] = [];
+
+  objects[1] = Buffer.from("<< /Type /Catalog /Pages 2 0 R >>", "binary");
+  objects[2] = Buffer.alloc(0);
+
+  for (let index = 0; index < pages.length; index++) {
+    const sourcePath = pickPdfSourcePageFile(bookDir, index);
+    if (!sourcePath) continue;
+
+    const image = await sharp(sourcePath, { limitInputPixels: false })
+      .rotate()
+      .flatten({ background: "#ffffff" })
+      .resize({ width: 1440, withoutEnlargement: true })
+      .jpeg({ quality: 92, mozjpeg: true })
+      .toBuffer({ resolveWithObject: true });
+
+    const width = image.info.width;
+    const height = image.info.height;
+    const imageObjectNumber = objects.length;
+    objects.push(Buffer.concat([
+      Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${image.data.length} >>\nstream\n`, "binary"),
+      image.data,
+      Buffer.from("\nendstream", "binary")
+    ]));
+
+    const content = Buffer.from(
+      `q\n${width} 0 0 ${height} 0 0 cm\n/Im${index} Do\nQ\n${buildPdfTextEditCommands(textEdits, index, width, height)}`,
+      "binary"
+    );
+    const contentObjectNumber = objects.length;
+    objects.push(Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "binary"),
+      content,
+      Buffer.from("endstream", "binary")
+    ]));
+
+    const pageObjectNumber = objects.length;
+    objects.push(Buffer.from(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Im${index} ${imageObjectNumber} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> /F3 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >> /F4 << /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >> /F5 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> /F6 << /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >> >> >> /Contents ${contentObjectNumber} 0 R >>`,
+      "binary"
+    ));
+    pageObjectNumbers.push(pageObjectNumber);
+  }
+
+  if (pageObjectNumbers.length === 0) {
+    throw new Error("No pages available for PDF download");
+  }
+
+  objects[2] = Buffer.from(`<< /Type /Pages /Count ${pageObjectNumbers.length} /Kids [${pageObjectNumbers.map((num) => `${num} 0 R`).join(" ")}] >>`, "binary");
+
+  const chunks: Buffer[] = [Buffer.from(`%PDF-1.4\n% ${escapePdfText(title)}\n`, "binary")];
+  const offsets = [0];
+  let byteOffset = chunks[0].length;
+
+  for (let objectNumber = 1; objectNumber < objects.length; objectNumber++) {
+    offsets[objectNumber] = byteOffset;
+    const objectHeader = Buffer.from(`${objectNumber} 0 obj\n`, "binary");
+    const objectFooter = Buffer.from("\nendobj\n", "binary");
+    chunks.push(objectHeader, objects[objectNumber], objectFooter);
+    byteOffset += objectHeader.length + objects[objectNumber].length + objectFooter.length;
+  }
+
+  const xrefOffset = byteOffset;
+  const xrefRows = [
+    `xref\n0 ${objects.length}`,
+    "0000000000 65535 f ",
+    ...offsets.slice(1).map((offset) => `${String(offset).padStart(10, "0")} 00000 n `)
+  ].join("\n");
+  const trailer = `\ntrailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  chunks.push(Buffer.from(xrefRows + trailer, "binary"));
+
+  return Buffer.concat(chunks);
+}
+
+function prunePresence(bookId: string, windowMs = VIEWER_PRESENCE_WINDOW_SECONDS * 1000) {
+  const bookMap = presenceMap.get(bookId);
+  if (!bookMap) return 0;
+  const now = Date.now();
+  for (const [viewerId, lastSeen] of bookMap.entries()) {
+    if (now - lastSeen > windowMs) {
+      bookMap.delete(viewerId);
+    }
+  }
+  if (bookMap.size === 0) {
+    presenceMap.delete(bookId);
+  }
+  return bookMap.size;
+}
+
+function touchPresence(bookId: string, viewerId: string, windowMs = VIEWER_PRESENCE_WINDOW_SECONDS * 1000) {
+  let bookMap = presenceMap.get(bookId);
+  if (!bookMap) {
+    bookMap = new Map<string, number>();
+    presenceMap.set(bookId, bookMap);
+  }
+  bookMap.set(viewerId, Date.now());
+  return prunePresence(bookId, windowMs);
+}
+
+function snapshotPresence(windowMs = VIEWER_PRESENCE_WINDOW_SECONDS * 1000) {
+  const snapshot: Record<string, number> = {};
+  for (const bookId of presenceMap.keys()) {
+    snapshot[bookId] = prunePresence(bookId, windowMs);
+  }
+  return snapshot;
+}
+
+function toDateKey(date: Date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function buildTrailingDates(days: number) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const dates: string[] = [];
+  for (let offset = days - 1; offset >= 0; offset -= 1) {
+    const current = new Date(today);
+    current.setDate(today.getDate() - offset);
+    dates.push(toDateKey(current));
+  }
+  return dates;
+}
+
+function formatFlipbookName(name?: string, maxLength = 24) {
+  const trimmed = (name || "Untitled flipbook").trim();
+  if (trimmed.length <= maxLength) return trimmed;
+  return `${trimmed.slice(0, maxLength - 3)}...`;
+}
+
+function normalizeOptionalString(value: unknown) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function normalizeEmail(value: unknown) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed && trimmed.includes("@") ? trimmed : null;
+}
+
+function normalizePassword(value: unknown) {
+  return typeof value === "string" ? value : "";
+}
+
+function isBcryptHash(value: unknown) {
+  return typeof value === "string" && /^\$2[aby]\$/.test(value);
+}
+
+async function hashAccountPassword(password: string) {
+  return bcrypt.hash(password, PASSWORD_SALT_ROUNDS);
+}
+
+async function verifyAccountPassword(password: string, storedPassword: unknown) {
+  if (!password || !isBcryptHash(storedPassword)) return false;
+  return bcrypt.compare(password, storedPassword);
+}
+
+function normalizePlanLimit(value: unknown) {
+  if (value === undefined || value === null || value === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.max(0, Math.floor(parsed));
+}
+
+function normalizeOptionalBooleanFlag(value: unknown) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(normalized)) return true;
+    if (["0", "false", "no", "off"].includes(normalized)) return false;
+  }
+  return null;
+}
+
+function parseSsoEntitlements(value: unknown): Record<string, any> {
+  if (!value) return {};
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, any> : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
+}
+
+function inferFlipbooksLimitFromPlanName(planName: string | null) {
+  const normalized = (planName || "").trim().toLowerCase();
+  if (!normalized) return null;
+  for (const [planKey, limit] of Object.entries(PLAN_FLIPBOOK_LIMITS)) {
+    if (normalized.includes(planKey)) return limit;
+  }
+  return null;
+}
+
+function serializeEntitlements(entitlements: Record<string, any>) {
+  return Object.keys(entitlements).length > 0 ? JSON.stringify(entitlements) : null;
+}
+
+function extractSsoPlan(body: any) {
+  const plan = body?.plan;
+  const limits = body?.limits;
+  const entitlements = parseSsoEntitlements(body?.flipbook_entitlements ?? body?.flipbookEntitlements);
+  const entitlementLimits = entitlements?.limits && typeof entitlements.limits === "object" ? entitlements.limits : {};
+  const entitlementFeatures = entitlements?.features && typeof entitlements.features === "object" ? entitlements.features : {};
+  const planId = normalizeOptionalString(body?.planId) || normalizeOptionalString(body?.plan_id) || normalizeOptionalString(plan?.id);
+  const planName = normalizeOptionalString(body?.planName) || normalizeOptionalString(body?.plan_name) || normalizeOptionalString(plan?.name);
+  const flipbooksLimit =
+    normalizePlanLimit(body?.flipbooks_limit) ??
+    normalizePlanLimit(body?.flipbooksLimit) ??
+    normalizePlanLimit(entitlements?.flipbooks_limit) ??
+    normalizePlanLimit(entitlements?.flipbooksLimit) ??
+    normalizePlanLimit(entitlementLimits?.flipbooks_limit) ??
+    normalizePlanLimit(entitlementLimits?.flipbooksLimit) ??
+    normalizePlanLimit(entitlementLimits?.flipbooks) ??
+    normalizePlanLimit(body?.maxFlipbooks) ??
+    normalizePlanLimit(body?.max_flipbooks) ??
+    normalizePlanLimit(plan?.maxFlipbooks) ??
+    normalizePlanLimit(plan?.max_flipbooks) ??
+    normalizePlanLimit(limits?.flipbooks) ??
+    normalizePlanLimit(limits?.maxFlipbooks) ??
+    inferFlipbooksLimitFromPlanName(planName);
+  const editPdfDirectly =
+    normalizeOptionalBooleanFlag(body?.edit_pdf_directly) ??
+    normalizeOptionalBooleanFlag(body?.editPdfDirectly) ??
+    normalizeOptionalBooleanFlag(entitlements?.edit_pdf_directly) ??
+    normalizeOptionalBooleanFlag(entitlements?.editPdfDirectly) ??
+    normalizeOptionalBooleanFlag(entitlementFeatures?.edit_pdf_directly) ??
+    normalizeOptionalBooleanFlag(entitlementFeatures?.editPdfDirectly) ??
+    false;
+
+  return {
+    planId,
+    planName,
+    flipbooksLimit,
+    maxFlipbooks: flipbooksLimit,
+    editPdfDirectly,
+    entitlementsJson: serializeEntitlements(entitlements)
+  };
+}
+
+function userFlipbooksLimit(user: any) {
+  const limit = user?.flipbooks_limit ?? user?.max_flipbooks ?? null;
+  return limit === null || limit === undefined ? null : Number(limit);
+}
+
+function isUserRole(value: unknown): value is UserRole {
+  return typeof value === "string" && USER_ROLES.includes(value as UserRole);
+}
+
+function isAdminRole(role: unknown) {
+  return role === "admin" || role === "superadmin";
+}
+
+async function getActorUser(connection: mysql.Pool, actorUserId: unknown) {
+  const parsedActorUserId = Number(actorUserId);
+  if (!Number.isInteger(parsedActorUserId) || parsedActorUserId <= 0) return null;
+
+  const [rows]: any = await connection.execute(
+    "SELECT id, email, role, suspended_at FROM users WHERE id = ?",
+    [parsedActorUserId]
+  );
+  return rows[0] || null;
+}
+
+async function getInitialAdminRole(connection: mysql.Pool) {
+  const [rows]: any = await connection.execute("SELECT COUNT(*) AS count FROM users WHERE role IN ('admin', 'superadmin')");
+  const adminCount = Number(rows?.[0]?.count || 0);
+  return adminCount === 0 ? "superadmin" : "user";
+}
+
+async function createAdminNotification(
+  connection: mysql.Pool,
+  notification: {
+    type?: "info" | "warning" | "error";
+    title: string;
+    message: string;
+    entityType?: string;
+    entityId?: string | number | null;
+    actorUserId?: number | null;
+  }
+) {
+  try {
+    await connection.execute(
+      `INSERT INTO admin_notifications
+        (type, title, message, entity_type, entity_id, actor_user_id)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        notification.type || "info",
+        notification.title,
+        notification.message,
+        notification.entityType || null,
+        notification.entityId == null ? null : String(notification.entityId),
+        notification.actorUserId || null
+      ]
+    );
+  } catch (err) {
+    console.warn("[Notifications] Failed to create admin notification:", err);
+  }
+}
+
+function parseTextEditsForStats(value: unknown): MenuTextEdit[] {
+  if (Array.isArray(value)) return value as MenuTextEdit[];
+  if (typeof value !== "string" || !value.trim()) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeTextEditsForComparison(edits: unknown) {
+  return parseTextEditsForStats(edits)
+    .map((edit: any) => ({
+      pageIndex: Number(edit?.pageIndex) || 0,
+      originalText: String(edit?.originalText || ""),
+      text: String(edit?.text || ""),
+      x: Number(edit?.x) || 0,
+      y: Number(edit?.y) || 0,
+      w: Number(edit?.w) || 0,
+      h: Number(edit?.h) || 0,
+      fontFamily: String(edit?.fontFamily || ""),
+      fontSize: Number(edit?.fontSize) || 0,
+      fontWeight: Number(edit?.fontWeight) || 0,
+      align: String(edit?.align || ""),
+      color: String(edit?.color || ""),
+      backgroundColor: String(edit?.backgroundColor || "")
+    }))
+    .sort((a, b) =>
+      a.pageIndex - b.pageIndex ||
+      a.originalText.localeCompare(b.originalText) ||
+      a.x - b.x ||
+      a.y - b.y
+    );
+}
+
+function haveTextEditsChanged(previousEdits: unknown, nextEdits: unknown) {
+  return JSON.stringify(normalizeTextEditsForComparison(previousEdits)) !==
+    JSON.stringify(normalizeTextEditsForComparison(nextEdits));
+}
+
+async function recordTextEditSession(
+  connection: mysql.Pool,
+  flipbookId: string,
+  userId: number | null,
+  textEdits: unknown
+) {
+  const edits = parseTextEditsForStats(textEdits);
+  if (edits.length === 0) return;
+
+  const pageCounts = new Map<number, number>();
+  for (const edit of edits) {
+    const pageIndex = Number(edit?.pageIndex);
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) continue;
+    pageCounts.set(pageIndex, (pageCounts.get(pageIndex) || 0) + 1);
+  }
+  if (pageCounts.size === 0) return;
+
+  const sessionId = randomUUID();
+  for (const [pageIndex, editCount] of pageCounts.entries()) {
+    await connection.execute(
+      `INSERT INTO flipbook_text_edit_sessions
+        (session_id, flipbook_id, user_id, page_index, edit_count)
+       VALUES (?, ?, ?, ?, ?)`,
+      [sessionId, flipbookId, userId || null, pageIndex, editCount]
+    );
+  }
+}
+
+function isLocalRequest(req: express.Request) {
+  const host = (req.hostname || "").toLowerCase();
+  const remoteAddress = req.socket.remoteAddress || "";
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    remoteAddress === "127.0.0.1" ||
+    remoteAddress === "::1" ||
+    remoteAddress === "::ffff:127.0.0.1"
+  );
+}
+
+async function getPool() {
+  if (pool) return pool;
+  if (!fs.existsSync(CONFIG_PATH)) return null;
+  
+  const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+  pool = mysql.createPool({
+    host: config.host,
+    user: config.user,
+    password: config.password,
+    database: config.database,
+    waitForConnections: true,
+    connectionLimit: 10,
+    queueLimit: 0
+  });
+  await initDatabase(pool);
+  return pool;
+}
+
+async function initDatabase(connection: mysql.Pool) {
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      email VARCHAR(255) UNIQUE,
+      password VARCHAR(255),
+      name VARCHAR(255),
+      role VARCHAR(50) DEFAULT 'user',
+      auth_source VARCHAR(50) NULL,
+      external_plan_id VARCHAR(255) NULL,
+      external_plan_name VARCHAR(255) NULL,
+      flipbooks_limit INT NULL,
+      max_flipbooks INT NULL,
+      edit_pdf_directly TINYINT(1) DEFAULT 0,
+      flipbook_entitlements_json LONGTEXT NULL,
+      plan_synced_at DATETIME NULL,
+      suspended_at DATETIME NULL,
+      suspended_by INT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  // Migration: Ensure role column exists for existing installations
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN role VARCHAR(50) DEFAULT 'user'");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+
+  try {
+    await connection.execute("UPDATE users SET role = 'superadmin' WHERE LOWER(TRIM(email)) = ? AND role <> 'superadmin'", [SUPERADMIN_EMAIL]);
+  } catch (e) {
+    // Best-effort migration for older installs that used email-based superadmin checks
+  }
+
+  // Migration: ensure created_at exists for existing installations
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN created_at DATETIME DEFAULT CURRENT_TIMESTAMP");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN auth_source VARCHAR(50) NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN external_plan_id VARCHAR(255) NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN external_plan_name VARCHAR(255) NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN flipbooks_limit INT NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN max_flipbooks INT NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN edit_pdf_directly TINYINT(1) DEFAULT 0");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN flipbook_entitlements_json LONGTEXT NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("UPDATE users SET flipbooks_limit = max_flipbooks WHERE flipbooks_limit IS NULL AND max_flipbooks IS NOT NULL");
+  } catch (e) {
+    // Best-effort backfill for installations that already synced max_flipbooks
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN plan_synced_at DATETIME NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN suspended_at DATETIME NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+  try {
+    await connection.execute("ALTER TABLE users ADD COLUMN suspended_by INT NULL");
+  } catch (e) {
+    // Column already exists or other error we can ignore during init
+  }
+
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS flipbooks (
+      id VARCHAR(255) PRIMARY KEY,
+      user_id INT,
+      name VARCHAR(255),
+      pages_json LONGTEXT,
+      settings_json LONGTEXT,
+      overlays_json LONGTEXT,
+      texts_json LONGTEXT,
+      ocr_json LONGTEXT,
+      text_edits_json LONGTEXT,
+      view_count INT DEFAULT 0,
+      total_view_time BIGINT DEFAULT 0,
+      total_pages_viewed INT DEFAULT 0,
+      completed_count INT DEFAULT 0,
+      replacement_count INT DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      content_updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id)
+    )
+  `);
+
+  // Migration: ensure new columns exist for existing installations
+  const migrations = [
+    "ALTER TABLE flipbooks ADD COLUMN settings_json LONGTEXT",
+    "ALTER TABLE flipbooks ADD COLUMN overlays_json LONGTEXT",
+    "ALTER TABLE flipbooks ADD COLUMN texts_json LONGTEXT",
+    "ALTER TABLE flipbooks ADD COLUMN ocr_json LONGTEXT",
+    "ALTER TABLE flipbooks ADD COLUMN text_edits_json LONGTEXT",
+    "ALTER TABLE flipbooks ADD COLUMN view_count INT DEFAULT 0",
+    "ALTER TABLE flipbooks ADD COLUMN total_view_time BIGINT DEFAULT 0",
+    "ALTER TABLE flipbooks ADD COLUMN total_pages_viewed INT DEFAULT 0",
+    "ALTER TABLE flipbooks ADD COLUMN completed_count INT DEFAULT 0",
+    "ALTER TABLE flipbooks ADD COLUMN replacement_count INT DEFAULT 0",
+    "ALTER TABLE flipbooks ADD COLUMN content_updated_at DATETIME NULL"
+  ];
+
+  for (const migration of migrations) {
+    try {
+      await connection.execute(migration);
+    } catch (e) {
+      // Column already exists or other error we can ignore during init
+    }
+  }
+
+  try {
+    await connection.execute(`
+      UPDATE flipbooks f
+      SET content_updated_at = COALESCE(
+        content_updated_at,
+        (SELECT MAX(r.replaced_at) FROM flipbook_replacement_events r WHERE r.flipbook_id = f.id),
+        created_at,
+        NOW()
+      )
+      WHERE content_updated_at IS NULL
+    `);
+  } catch (e) {
+    // Older installations without the column will be handled by the migration above on next init
+  }
+
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS flipbook_view_events (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      flipbook_id VARCHAR(255) NOT NULL,
+      viewed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      duration_ms BIGINT DEFAULT 0,
+      pages_viewed INT DEFAULT 0,
+      completed TINYINT(1) DEFAULT 0,
+      INDEX idx_flipbook_view_events_viewed_at (viewed_at),
+      INDEX idx_flipbook_view_events_flipbook_id (flipbook_id),
+      CONSTRAINT fk_flipbook_view_events_flipbook
+        FOREIGN KEY (flipbook_id) REFERENCES flipbooks(id)
+        ON DELETE CASCADE
+    )
+  `);
+
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS flipbook_replacement_events (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      flipbook_id VARCHAR(255),
+      replaced_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(flipbook_id) REFERENCES flipbooks(id) ON DELETE CASCADE
+    )
+  `);
+
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS admin_notifications (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      type VARCHAR(20) DEFAULT 'info',
+      title VARCHAR(255) NOT NULL,
+      message TEXT NOT NULL,
+      entity_type VARCHAR(50) NULL,
+      entity_id VARCHAR(255) NULL,
+      actor_user_id INT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      read_at DATETIME NULL,
+      INDEX idx_admin_notifications_created_at (created_at),
+      INDEX idx_admin_notifications_read_at (read_at),
+      INDEX idx_admin_notifications_entity (entity_type, entity_id)
+    )
+  `);
+
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS flipbook_text_edit_sessions (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      session_id VARCHAR(64) NOT NULL,
+      flipbook_id VARCHAR(255) NOT NULL,
+      user_id INT NULL,
+      page_index INT NOT NULL,
+      edit_count INT DEFAULT 0,
+      saved_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_text_edit_sessions_saved_at (saved_at),
+      INDEX idx_text_edit_sessions_flipbook_page (flipbook_id, page_index),
+      INDEX idx_text_edit_sessions_user_id (user_id),
+      CONSTRAINT fk_text_edit_sessions_flipbook
+        FOREIGN KEY (flipbook_id) REFERENCES flipbooks(id)
+        ON DELETE CASCADE,
+      CONSTRAINT fk_text_edit_sessions_user
+        FOREIGN KEY (user_id) REFERENCES users(id)
+        ON DELETE SET NULL
+    )
+  `);
+}
+
+// Helper: Load config and ensure appApiKey exists
+function loadConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) {
+    return null;
+  }
+  let config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+  
+  // Auto-generate appApiKey if missing
+  if (!config.appApiKey) {
+    config.appApiKey = Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+  }
+  return config;
+}
+
+// Middleware: Require API key for admin routes
+const requireAdminApiKey = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const config = loadConfig();
+  if (!config) {
+    return res.status(500).json({ error: "App not configured" });
+  }
+  const apiKey = req.header("x-app-api-key");
+  if (!apiKey || apiKey !== config.appApiKey) {
+    return res.status(401).json({ error: "Unauthorized: Invalid or missing API key" });
+  }
+  next();
+};
+
+async function startServer() {
+  const app = express();
+  const PORT = process.env.PORT || 3000;
+
+  app.use(express.json({ limit: '200mb' }));
+  app.use(express.urlencoded({ limit: '200mb', extended: true }));
+
+  // Simple health check for cPanel/Passenger
+  app.get("/api/health", (req, res) => {
+    res.status(200).json({ status: "OK", timestamp: new Date().toISOString() });
+  });
+
+  // DIAGNOSTIC ROUTE: Use this to find the real paths on your server
+  app.get("/api/debug-paths", (req, res) => {
+    const dPath = path.join(__dirname, "dist");
+    const iPath = path.join(dPath, "index.html");
+    res.json({
+      __dirname,
+      cwd: process.cwd(),
+      expectedDistPath: dPath,
+      distExists: fs.existsSync(dPath),
+      indexExists: fs.existsSync(iPath),
+      nodeVersion: process.version,
+      env: process.env.NODE_ENV
+    });
+  });
+
+  // Middleware to check if configured
+  app.use(async (req, res, next) => {
+    const isApiRoute = req.path.startsWith('/api');
+    const isSetupRoute = req.path.startsWith('/api/setup');
+    const isHealthRoute = req.path === '/api/health';
+    const isDebugRoute = req.path === '/api/debug-paths';
+    const isConfigured = fs.existsSync(CONFIG_PATH);
+
+    if (!isConfigured && isApiRoute && !isSetupRoute && !isHealthRoute && !isDebugRoute) {
+      return res.status(403).json({ error: "App not configured", needsSetup: true });
+    }
+    next();
+  });
+
+  // Setup Routes
+  app.get("/api/setup/status", (req, res) => {
+    res.json({ configured: fs.existsSync(CONFIG_PATH) });
+  });
+
+  app.get("/api/auth/sso-login-url", (req, res) => {
+    const config = loadConfig();
+    if (!config) {
+      return res.status(404).json({ error: "App not configured", enabled: false });
+    }
+
+    res.json(getPublicSsoLoginConfig(config));
+  });
+
+  app.get("/api/ocr/nvidia/status", (req, res) => {
+    const ocrConfig = getNvidiaOcrConfig();
+    res.json({
+      enabled: ocrConfig.enabled,
+      endpoint: ocrConfig.enabled ? ocrConfig.endpoint : null,
+      model: ocrConfig.model,
+      hasApiKey: ocrConfig.hasApiKey,
+      mergeLevels: NVIDIA_OCR_MERGE_LEVELS
+    });
+  });
+
+  app.post("/api/ocr/nvidia", async (req, res) => {
+    const rawPages = Array.isArray(req.body?.pages)
+      ? req.body.pages
+      : Array.isArray(req.body?.images)
+      ? req.body.images.map((dataUrl: string) => ({ dataUrl }))
+      : [];
+    const pages = rawPages
+      .slice(0, NVIDIA_OCR_MAX_IMAGES)
+      .map((page: any) => ({
+        dataUrl: typeof page === "string" ? page : page?.dataUrl,
+        width: typeof page === "string" ? null : Number(page?.width) || null,
+        height: typeof page === "string" ? null : Number(page?.height) || null
+      }))
+      .filter((page: NvidiaOcrInputPage) => isSupportedOcrDataUrl(page.dataUrl));
+
+    if (pages.length === 0) {
+      return res.status(400).json({
+        error: "At least one PNG or JPEG data URL is required for NVIDIA OCR."
+      });
+    }
+
+    try {
+      const mergeLevel = normalizeOcrMergeLevel(req.body?.mergeLevel || req.body?.merge_level);
+      const result = await runNvidiaOcr(pages, mergeLevel);
+      res.json({
+        ...result,
+        truncated: rawPages.length > pages.length,
+        maxImages: NVIDIA_OCR_MAX_IMAGES
+      });
+    } catch (err: any) {
+      const statusCode = Number(err?.statusCode) || (err?.name === "AbortError" ? 504 : 502);
+      const message =
+        err?.name === "AbortError"
+          ? "NVIDIA OCR request timed out."
+          : err?.message || "NVIDIA OCR request failed.";
+      res.status(statusCode).json({ error: message, model: getNvidiaOcrConfig().model });
+    }
+  });
+
+  app.get("/api/fonts/catalog", async (req, res) => {
+    try {
+      const catalog = await getFontCatalog(
+        typeof req.query.q === "string" ? req.query.q : "",
+        Number(req.query.limit) || 600
+      );
+      res.json(catalog);
+    } catch (err: any) {
+      res.status(500).json({
+        error: err?.message || "Font catalog could not be loaded.",
+        fonts: FALLBACK_FONT_CATALOG
+      });
+    }
+  });
+
+  app.post("/api/setup/install", async (req, res) => {
+    if (fs.existsSync(CONFIG_PATH)) {
+      return res.status(400).json({ error: "App already configured" });
+    }
+
+    const { host, user, password, database, storagePath, ssoEnabled, ssoWebsiteId, biolinksUrl, biolinksApiKey, appApiKey } = req.body;
+
+    try {
+      // Test connection
+      const testPool = mysql.createPool({ host, user, password, database });
+      await testPool.getConnection();
+      
+      // Init tables
+      await initDatabase(testPool);
+      await testPool.end();
+
+      // Ensure storage directory exists
+      if (storagePath && !fs.existsSync(storagePath)) {
+        fs.mkdirSync(storagePath, { recursive: true });
+      }
+
+      // Save config
+      const config = { 
+        host, 
+        user, 
+        password, 
+        database,
+        storagePath: storagePath || path.join(__dirname, "storage"),
+        ssoEnabled: !!ssoEnabled,
+        ssoWebsiteId: typeof ssoWebsiteId === "string" && ssoWebsiteId.trim() ? ssoWebsiteId.trim() : DEFAULT_SSO_WEBSITE_ID,
+        biolinksUrl: biolinksUrl || '',
+        biolinksApiKey: biolinksApiKey || '',
+        appApiKey: appApiKey || Math.random().toString(36).substring(2, 15)
+      };
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+      
+      res.json({ success: true });
+      
+      pool = null; 
+    } catch (err: any) {
+      res.status(500).json({ error: "Database connection failed: " + err.message });
+    }
+  });
+
+  // Auth Routes
+  // 66biolinks SSO Login Endpoint
+  // Called by 66biolinks when a user clicks the link to access this flipbook
+  app.post("/admin-api/sso/login", async (req, res) => {
+    if (!fs.existsSync(CONFIG_PATH)) {
+      return res.status(400).json({ errors: [{ title: "App not configured" }] });
+    }
+
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const db = await getPool();
+
+    try {
+      // Validate API key from Authorization header
+      const authHeader = req.header("Authorization");
+      const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+
+      if (!token || token !== config.appApiKey) {
+        console.warn("[SSO] Invalid API key attempt from", req.ip);
+        pushSsoAudit({
+          ts: Date.now(),
+          status: "invalid_key",
+          error: "Invalid API key",
+          sourceIp: req.ip
+        });
+        return res.status(401).json({ 
+          errors: [{ title: "Unauthorized: Invalid API key" }] 
+        });
+      }
+
+      // Extract user data from form data
+      const email = req.body?.email;
+      const name = req.body?.name || "";
+      const redirect = req.body?.redirect || "/dashboard";
+      const { planId, planName, flipbooksLimit, maxFlipbooks, editPdfDirectly, entitlementsJson } = extractSsoPlan(req.body);
+
+      if (!email || typeof email !== "string") {
+        pushSsoAudit({
+          ts: Date.now(),
+          status: "missing_email",
+          error: "Email is required",
+          sourceIp: req.ip
+        });
+        return res.status(400).json({ 
+          errors: [{ title: "Email is required" }] 
+        });
+      }
+
+      // Check if user exists, if not create
+      const [rows]: any = await db.execute(
+        "SELECT id, email, name, role, auth_source, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, suspended_at FROM users WHERE email = ?",
+        [email]
+      );
+      
+      let user = rows[0];
+
+      if (!user) {
+        // Create new user from SSO
+        const role = await getInitialAdminRole(db);
+        const [result]: any = await db.execute(
+          `INSERT INTO users (
+            email, password, name, role, auth_source, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, plan_synced_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+          [
+            email,
+            "SSO_USER_" + Math.random().toString(36).substring(2, 15),
+            name || "",
+            role,
+            "seamlessqrcode",
+            planId,
+            planName,
+            flipbooksLimit,
+            maxFlipbooks,
+            editPdfDirectly ? 1 : 0,
+            entitlementsJson
+          ]
+        );
+        user = {
+          id: result.insertId,
+          email,
+          name: name || "",
+          role,
+          auth_source: "seamlessqrcode",
+          external_plan_id: planId,
+          external_plan_name: planName,
+          flipbooks_limit: flipbooksLimit,
+          max_flipbooks: maxFlipbooks,
+          edit_pdf_directly: editPdfDirectly ? 1 : 0,
+          flipbook_entitlements_json: entitlementsJson
+        };
+        await createAdminNotification(db, {
+          type: "info",
+          title: "New user created",
+          message: `${email} was created through Seamless QR Code SSO.`,
+          entityType: "user",
+          entityId: result.insertId
+        });
+        console.log("[SSO] Created new user:", email);
+      } else {
+        if (user.suspended_at) {
+          return res.status(403).json({ errors: [{ title: "This account has been suspended" }] });
+        }
+
+        // Keep SSO-linked plan metadata in sync with Seamless QR Code.
+        const nextName = name || user.name || "";
+        const needsUpdate =
+          nextName !== (user.name || "") ||
+          user.auth_source !== "seamlessqrcode" ||
+          (user.external_plan_id || null) !== planId ||
+          (user.external_plan_name || null) !== planName ||
+          (user.flipbooks_limit ?? null) !== flipbooksLimit ||
+          (user.max_flipbooks ?? null) !== maxFlipbooks ||
+          Boolean(user.edit_pdf_directly) !== editPdfDirectly ||
+          (user.flipbook_entitlements_json || null) !== entitlementsJson;
+
+        if (needsUpdate) {
+          await db.execute(
+            `UPDATE users
+             SET name = ?, auth_source = ?, external_plan_id = ?, external_plan_name = ?, flipbooks_limit = ?, max_flipbooks = ?, edit_pdf_directly = ?, flipbook_entitlements_json = ?, plan_synced_at = NOW()
+             WHERE id = ?`,
+            [nextName, "seamlessqrcode", planId, planName, flipbooksLimit, maxFlipbooks, editPdfDirectly ? 1 : 0, entitlementsJson, user.id]
+          );
+          user.name = nextName;
+          user.auth_source = "seamlessqrcode";
+          user.external_plan_id = planId;
+          user.external_plan_name = planName;
+          user.flipbooks_limit = flipbooksLimit;
+          user.max_flipbooks = maxFlipbooks;
+          user.edit_pdf_directly = editPdfDirectly ? 1 : 0;
+          user.flipbook_entitlements_json = entitlementsJson;
+        }
+        console.log("[SSO] Authenticated existing user:", email);
+      }
+
+      // Record successful SSO
+      pushSsoAudit({
+        ts: Date.now(),
+        status: "success",
+        emailMasked: maskEmail(email),
+        externalId: String(user.id),
+        sourceIp: req.ip
+      });
+
+      // Create a short-lived one-time token so the browser only logs in after
+      // the server verifies the request originated from Seamless QR Code.
+      prunePendingSsoLogins();
+      const ssoToken = randomUUID();
+      pendingSsoLogins.set(ssoToken, {
+        createdAt: Date.now(),
+        provider: "seamlessqrcode",
+        user: {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          authSource: user.auth_source || null,
+          planId: user.external_plan_id || null,
+          planName: user.external_plan_name || null,
+          maxFlipbooks: userFlipbooksLimit(user),
+          flipbooksLimit: userFlipbooksLimit(user),
+          editPdfDirectly: Boolean(user.edit_pdf_directly)
+        }
+      });
+
+      // Create redirect URL with user data encoded
+      // Use actual request origin instead of hardcoded localhost
+      const protocol = req.protocol || (req.get('x-forwarded-proto') || 'http');
+      const host = req.get('host') || `localhost:${PORT}`;
+      const baseUrl = `${protocol}://${host}`;
+      const redirectUrl = new URL(redirect, baseUrl);
+      redirectUrl.searchParams.set("sso", ssoToken);
+
+      // Return in 66biolinks expected format
+      res.json({
+        data: {
+          url: redirectUrl.toString()
+        }
+      });
+
+    } catch (err: any) {
+      pushSsoAudit({
+        ts: Date.now(),
+        status: "error",
+        error: err?.message || "SSO login failed",
+        sourceIp: req.ip
+      });
+      console.error("[SSO] Login error:", err);
+      res.status(500).json({ 
+        errors: [{ title: "SSO login failed: " + err.message }] 
+      });
+    }
+  });
+
+  app.get("/api/admin/sso-audit", (req, res) => {
+    if (!fs.existsSync(CONFIG_PATH)) {
+      return res.status(400).json({ error: "App not configured" });
+    }
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const apiKey = req.header("x-app-api-key");
+    if (!apiKey || apiKey !== config.appApiKey) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+    const rawLimit = parseInt((req.query.limit as string) || "50", 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), MAX_SSO_AUDIT) : MAX_SSO_AUDIT;
+    const entries = ssoAudit.slice(-limit).reverse();
+    res.json({ entries });
+  });
+
+  app.post("/api/auth/sso", async (req, res) => {
+    const token = req.body?.token;
+    if (!token || typeof token !== "string") {
+      pushSsoAudit({
+        ts: Date.now(),
+        status: "missing_token",
+        error: "SSO token is required",
+        sourceIp: req.ip
+      });
+      return res.status(400).json({ error: "SSO token is required" });
+    }
+
+    prunePendingSsoLogins();
+    const session = pendingSsoLogins.get(token);
+    if (!session) {
+      pushSsoAudit({
+        ts: Date.now(),
+        status: "invalid",
+        tokenLen: token.length,
+        tokenPrefix: token.slice(0, 8),
+        error: "Invalid or expired SSO token",
+        sourceIp: req.ip
+      });
+      return res.status(401).json({ error: "Invalid or expired SSO token" });
+    }
+
+    pendingSsoLogins.delete(token);
+    res.json({
+      ...session.user,
+      authSource: session.provider,
+      ssoVerified: true
+    });
+  });
+
+  app.post("/api/auth/local", async (req, res) => {
+    if (!isLocalRequest(req)) {
+      return res.status(403).json({ error: "Local development login is only available on localhost." });
+    }
+
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected. Complete local setup first." });
+
+    const email = LOCAL_DEV_EMAIL;
+    const name = "Local Developer";
+
+    try {
+      const [rows]: any = await db.execute(
+        "SELECT id, email, name, role, auth_source, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, suspended_at FROM users WHERE email = ?",
+        [email]
+      );
+      let user = rows[0];
+
+      if (!user) {
+        const [result]: any = await db.execute(
+          "INSERT INTO users (email, password, name, role, auth_source, edit_pdf_directly) VALUES (?, ?, ?, ?, ?, ?)",
+          [email, "LOCAL_DEV_ONLY", name, "superadmin", "local_dev", 1]
+        );
+        user = {
+          id: result.insertId,
+          email,
+          name,
+          role: "superadmin",
+          auth_source: "local_dev",
+          external_plan_id: null,
+          external_plan_name: null,
+          flipbooks_limit: null,
+          max_flipbooks: null,
+          edit_pdf_directly: 1,
+          suspended_at: null
+        };
+        await createAdminNotification(db, {
+          type: "info",
+          title: "New local development user",
+          message: `${email} was created as a local superadmin.`,
+          entityType: "user",
+          entityId: result.insertId
+        });
+      } else {
+        await db.execute(
+          `UPDATE users
+           SET role = 'superadmin',
+               auth_source = 'local_dev',
+               name = IFNULL(NULLIF(name, ''), ?),
+               edit_pdf_directly = 1,
+               suspended_at = NULL,
+               suspended_by = NULL
+           WHERE id = ?`,
+          [name, user.id]
+        );
+        user = {
+          ...user,
+          name: user.name || name,
+          role: "superadmin",
+          auth_source: "local_dev",
+          edit_pdf_directly: 1,
+          suspended_at: null
+        };
+      }
+
+      if (user.suspended_at) {
+        return res.status(403).json({ error: "This account has been suspended" });
+      }
+
+      res.json({
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        authSource: user.auth_source || "local_dev",
+        localDev: true,
+        planId: user.external_plan_id || null,
+        planName: user.external_plan_name || null,
+        maxFlipbooks: userFlipbooksLimit(user),
+        flipbooksLimit: userFlipbooksLimit(user),
+        editPdfDirectly: Boolean(user.edit_pdf_directly)
+      });
+    } catch (err) {
+      console.error("Local development login failed:", err);
+      res.status(500).json({ error: "Local development login failed" });
+    }
+  });
+
+  app.post("/api/auth/register", async (req, res) => {
+    res.status(410).json({ error: "Direct registration is disabled. Use API SSO login." });
+  });
+
+  app.post("/api/auth/login", async (req, res) => {
+    res.status(410).json({
+      error: "Password login is disabled. Use Seamless QR Code SSO."
+    });
+  });
+
+  // System Check Route
+  app.get("/api/system/status", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.json({ status: "needs_setup" });
+
+    try {
+      const [userRows]: any = await db.execute("SELECT COUNT(*) as count FROM users");
+      const [flipRows]: any = await db.execute("SELECT COUNT(*) as count FROM flipbooks");
+      res.json({
+        status: "online",
+        database: "connected",
+        users: userRows[0].count,
+        flipbooks: flipRows[0].count,
+        environment: process.env.NODE_ENV || "development",
+        uptime: process.uptime(),
+        memory: process.memoryUsage()
+      });
+    } catch (err: any) {
+      res.status(500).json({ status: "error", error: err.message });
+    }
+  });
+
+  // Admin Routes
+  app.get("/api/admin/api-key", (req, res) => {
+    const config = loadConfig();
+    if (!config) {
+      return res.status(500).json({ error: "Config not found" });
+    }
+    res.json({ apiKey: config.appApiKey });
+  });
+
+  app.get("/api/admin/app-config", requireAdminApiKey, (req, res) => {
+    const config = loadConfig();
+    if (!config) {
+      return res.status(500).json({ error: "Config not found" });
+    }
+    res.json({
+      ssoEnabled: Boolean(config.ssoEnabled),
+      ssoSwitchLinksEnabled: Boolean(config.ssoSwitchLinksEnabled),
+      ssoWebsiteId: getConfigString(config, "ssoWebsiteId", DEFAULT_SSO_WEBSITE_ID),
+      biolinksUrl: config.biolinksUrl,
+      biolinksApiKey: config.biolinksApiKey,
+      appApiKey: config.appApiKey,
+      googleFontsEnabled: config.googleFontsEnabled !== undefined ? normalizeBooleanFlag(config.googleFontsEnabled) : Boolean(config.googleFontsApiKey || process.env.GOOGLE_FONTS_API_KEY),
+      googleFontsApiKeySet: Boolean(getConfigString(config, "googleFontsApiKey").trim() || process.env.GOOGLE_FONTS_API_KEY),
+      googleFontsApiKeyMasked: maskSecret(getConfigString(config, "googleFontsApiKey") || process.env.GOOGLE_FONTS_API_KEY),
+      adobeFontsProjectId: getConfigString(config, "adobeFontsProjectId") || process.env.ADOBE_FONTS_PROJECT_ID || "",
+      nvidiaOcrEnabled: config.nvidiaOcrEnabled !== undefined ? normalizeBooleanFlag(config.nvidiaOcrEnabled) : getNvidiaOcrConfig().enabled,
+      nvidiaOcrEndpoint: getConfigString(config, "nvidiaOcrEndpoint", NVIDIA_OCR_DEFAULT_ENDPOINT),
+      nvidiaOcrModel: getConfigString(config, "nvidiaOcrModel", NVIDIA_OCR_DEFAULT_MODEL),
+      nvidiaOcrApiKeySet: Boolean(getConfigString(config, "nvidiaOcrApiKey").trim() || process.env.NVIDIA_OCR_API_KEY || process.env.NVIDIA_API_KEY),
+      nvidiaOcrApiKeyMasked: maskSecret(getConfigString(config, "nvidiaOcrApiKey"))
+    });
+  });
+
+  app.post("/api/admin/app-config", requireAdminApiKey, async (req, res) => {
+    const {
+      ssoEnabled,
+      ssoSwitchLinksEnabled,
+      ssoWebsiteId,
+      biolinksUrl,
+      biolinksApiKey,
+      googleFontsEnabled,
+      googleFontsApiKey,
+      clearGoogleFontsApiKey,
+      adobeFontsProjectId,
+      nvidiaOcrEnabled,
+      nvidiaOcrEndpoint,
+      nvidiaOcrModel,
+      nvidiaOcrApiKey,
+      clearNvidiaOcrApiKey,
+      actorUserId
+    } = req.body;
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const actorUser = await getActorUser(db, actorUserId);
+    if (!actorUser || actorUser.role !== "superadmin" || actorUser.suspended_at) {
+      return res.status(403).json({ error: "Only an active superadmin can update app configuration" });
+    }
+
+    const config = loadConfig();
+    if (!config) {
+      return res.status(500).json({ error: "Config not found" });
+    }
+    config.ssoEnabled = ssoEnabled !== undefined ? ssoEnabled : config.ssoEnabled;
+    config.ssoSwitchLinksEnabled = ssoSwitchLinksEnabled !== undefined ? ssoSwitchLinksEnabled : config.ssoSwitchLinksEnabled;
+    if (typeof ssoWebsiteId === "string" && ssoWebsiteId.trim()) config.ssoWebsiteId = ssoWebsiteId.trim();
+    config.biolinksUrl = biolinksUrl || config.biolinksUrl;
+    config.biolinksApiKey = biolinksApiKey || config.biolinksApiKey;
+    if (googleFontsEnabled !== undefined) config.googleFontsEnabled = normalizeBooleanFlag(googleFontsEnabled);
+    applySecretUpdate(config, "googleFontsApiKey", googleFontsApiKey, clearGoogleFontsApiKey);
+    if (typeof adobeFontsProjectId === "string") config.adobeFontsProjectId = adobeFontsProjectId.trim();
+    if (nvidiaOcrEnabled !== undefined) config.nvidiaOcrEnabled = normalizeBooleanFlag(nvidiaOcrEnabled);
+    if (typeof nvidiaOcrEndpoint === "string" && nvidiaOcrEndpoint.trim()) config.nvidiaOcrEndpoint = nvidiaOcrEndpoint.trim();
+    if (typeof nvidiaOcrModel === "string" && nvidiaOcrModel.trim()) config.nvidiaOcrModel = nvidiaOcrModel.trim();
+    applySecretUpdate(config, "nvidiaOcrApiKey", nvidiaOcrApiKey, clearNvidiaOcrApiKey);
+    googleFontsCache = null;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+    res.json({ success: true });
+  });
+
+  app.get("/api/admin/stats", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [userCount]: any = await db.execute("SELECT COUNT(*) as count FROM users");
+      const [flipbookCount]: any = await db.execute("SELECT COUNT(*) as count FROM flipbooks");
+      const [viewStats]: any = await db.execute(
+        "SELECT COALESCE(SUM(view_count), 0) as totalViews, COALESCE(SUM(total_pages_viewed), 0) as totalPagesViewed, COALESCE(SUM(replacement_count), 0) as totalReplacements FROM flipbooks"
+      );
+      const [textEditStats]: any = await db.execute("SELECT COUNT(DISTINCT session_id) AS totalTextEditSessions FROM flipbook_text_edit_sessions");
+      res.json({
+        totalUsers: userCount[0].count,
+        totalFlipbooks: flipbookCount[0].count,
+        totalViews: viewStats[0]?.totalViews || 0,
+        totalPagesViewed: viewStats[0]?.totalPagesViewed || 0,
+        totalReplacements: viewStats[0]?.totalReplacements || 0,
+        totalTextEditSessions: textEditStats[0]?.totalTextEditSessions || 0
+      });
+    } catch (err) {
+      res.status(500).json({ error: "Failed to fetch stats" });
+    }
+  });
+
+  app.get("/api/admin/analytics", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const trailingDates = buildTrailingDates(30);
+      const windowStart = trailingDates[0];
+
+      const [
+        priorUsersResult,
+        userGrowthRows,
+        flipbookViewRows,
+        replacementRows,
+        topFlipbooksRows,
+        textEditSessionRows,
+        textEditPageRows
+      ]: any = await Promise.all([
+        db.execute(
+          "SELECT COUNT(*) AS count FROM users WHERE created_at < ?",
+          [`${windowStart} 00:00:00`]
+        ),
+        db.execute(`
+          SELECT DATE_FORMAT(created_at, '%Y-%m-%d') AS date_key, COUNT(*) AS count
+          FROM users
+          WHERE created_at >= ?
+          GROUP BY DATE(created_at)
+          ORDER BY DATE(created_at)
+        `, [`${windowStart} 00:00:00`]),
+        db.execute(`
+          SELECT DATE_FORMAT(viewed_at, '%Y-%m-%d') AS date_key, COUNT(*) AS views
+          FROM flipbook_view_events
+          WHERE viewed_at >= ?
+          GROUP BY DATE(viewed_at)
+          ORDER BY DATE(viewed_at)
+        `, [`${windowStart} 00:00:00`]),
+        db.execute(`
+          SELECT DATE_FORMAT(replaced_at, '%Y-%m-%d') AS date_key, COUNT(*) AS replacements
+          FROM flipbook_replacement_events
+          WHERE replaced_at >= ?
+          GROUP BY DATE(replaced_at)
+          ORDER BY DATE(replaced_at)
+        `, [`${windowStart} 00:00:00`]),
+        db.execute(`
+          SELECT
+            f.id,
+            f.name,
+            COUNT(v.id) AS views,
+            COALESCE(r.replacements, 0) AS replacements
+          FROM flipbooks f
+          JOIN flipbook_view_events v ON v.flipbook_id = f.id AND v.viewed_at >= ?
+          LEFT JOIN (
+            SELECT flipbook_id, COUNT(*) AS replacements
+            FROM flipbook_replacement_events
+            WHERE replaced_at >= ?
+            GROUP BY flipbook_id
+          ) r ON r.flipbook_id = f.id
+          GROUP BY f.id, f.name, r.replacements
+          ORDER BY views DESC, MAX(v.viewed_at) DESC
+          LIMIT 10
+        `, [`${windowStart} 00:00:00`, `${windowStart} 00:00:00`]),
+        db.execute(`
+          SELECT DATE_FORMAT(saved_at, '%Y-%m-%d') AS date_key, COUNT(DISTINCT session_id) AS sessions
+          FROM flipbook_text_edit_sessions
+          WHERE saved_at >= ?
+          GROUP BY DATE(saved_at)
+          ORDER BY DATE(saved_at)
+        `, [`${windowStart} 00:00:00`]),
+        db.execute(`
+          SELECT
+            s.flipbook_id,
+            f.name AS flipbook_name,
+            s.page_index,
+            s.user_id,
+            COALESCE(u.email, 'Deleted user') AS user_email,
+            COUNT(*) AS sessions,
+            SUM(s.edit_count) AS saved_edits,
+            MAX(s.saved_at) AS last_saved_at
+          FROM flipbook_text_edit_sessions s
+          JOIN flipbooks f ON f.id = s.flipbook_id
+          LEFT JOIN users u ON u.id = s.user_id
+          WHERE s.saved_at >= ?
+          GROUP BY s.flipbook_id, f.name, s.page_index, s.user_id, u.email
+          ORDER BY sessions DESC, last_saved_at DESC
+          LIMIT 50
+        `, [`${windowStart} 00:00:00`])
+      ]);
+
+      const priorUsers = Number(priorUsersResult?.[0]?.[0]?.count || 0);
+      const userGrowthMap = new Map<string, number>();
+      for (const row of userGrowthRows[0] || []) {
+        userGrowthMap.set(String(row.date_key), Number(row.count || 0));
+      }
+
+      const userGrowth = [];
+      let runningUserCount = priorUsers;
+      for (const date of trailingDates) {
+        runningUserCount += userGrowthMap.get(date) || 0;
+        userGrowth.push({ date, count: runningUserCount });
+      }
+
+      const flipbookViewsMap = new Map<string, number>();
+      for (const row of flipbookViewRows[0] || []) {
+        flipbookViewsMap.set(String(row.date_key), Number(row.views || 0));
+      }
+
+      const flipbookViews = trailingDates.map((date) => ({
+        date,
+        views: flipbookViewsMap.get(date) || 0
+      }));
+
+      const replacementMap = new Map<string, number>();
+      for (const row of replacementRows[0] || []) {
+        replacementMap.set(String(row.date_key), Number(row.replacements || 0));
+      }
+
+      const replacements = trailingDates.map((date) => ({
+        date,
+        replacements: replacementMap.get(date) || 0
+      }));
+
+      const topFlipbooks = (topFlipbooksRows[0] || []).map((row: any) => ({
+        id: row.id,
+        name: formatFlipbookName(row.name),
+        views: Number(row.views || 0),
+        replacements: Number(row.replacements || 0)
+      }));
+
+      const textEditSessionMap = new Map<string, number>();
+      for (const row of textEditSessionRows[0] || []) {
+        textEditSessionMap.set(String(row.date_key), Number(row.sessions || 0));
+      }
+
+      const textEditSessions = trailingDates.map((date) => ({
+        date,
+        sessions: textEditSessionMap.get(date) || 0
+      }));
+
+      const textEditPageStats = (textEditPageRows[0] || []).map((row: any) => ({
+        flipbookId: row.flipbook_id,
+        flipbookName: formatFlipbookName(row.flipbook_name),
+        pageIndex: Number(row.page_index || 0),
+        pageNumber: Number(row.page_index || 0) + 1,
+        userId: row.user_id ? Number(row.user_id) : null,
+        userEmail: row.user_email || "Deleted user",
+        sessions: Number(row.sessions || 0),
+        savedEdits: Number(row.saved_edits || 0),
+        lastSavedAt: row.last_saved_at
+      }));
+
+      res.json({
+        userGrowth,
+        flipbookViews,
+        replacements,
+        topFlipbooks,
+        textEditSessions,
+        textEditPageStats
+      });
+    } catch (err) {
+      console.error("GET /api/admin/analytics - Error:", err);
+      res.status(500).json({ error: "Failed to fetch analytics" });
+    }
+  });
+
+  app.get("/api/admin/users", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute(`
+        SELECT
+          u.id,
+          u.email,
+          u.name,
+          u.role,
+          u.auth_source,
+          u.suspended_at,
+          u.suspended_by,
+          u.created_at,
+          CASE WHEN u.password LIKE '$2%' THEN 1 ELSE 0 END AS has_password,
+          COUNT(f.id) as flipbook_count
+        FROM users u
+        LEFT JOIN flipbooks f ON f.user_id = u.id
+        GROUP BY u.id
+        ORDER BY u.created_at DESC
+      `);
+      res.json(rows);
+    } catch (err) {
+      res.status(500).json({ error: "Failed to fetch users" });
+    }
+  });
+
+  app.post("/api/admin/users", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const actorUserId = Number(req.body?.actorUserId);
+    const email = normalizeEmail(req.body?.email);
+    const password = normalizePassword(req.body?.password);
+    const name = normalizeOptionalString(req.body?.name) || "";
+    const requestedRole = isUserRole(req.body?.role) ? req.body.role : "user";
+
+    if (!email) {
+      return res.status(400).json({ error: "A valid email address is required" });
+    }
+
+    if (password.length < PASSWORD_MIN_LENGTH) {
+      return res.status(400).json({ error: `Password must be at least ${PASSWORD_MIN_LENGTH} characters` });
+    }
+
+    try {
+      const actorUser = await getActorUser(db, actorUserId);
+      if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+        return res.status(403).json({ error: "Only active admins can create users" });
+      }
+
+      if (isAdminRole(requestedRole) && actorUser.role !== "superadmin") {
+        return res.status(403).json({ error: "Only the superadmin can create admin accounts" });
+      }
+
+      const [existingRows]: any = await db.execute(
+        "SELECT id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1",
+        [email]
+      );
+      if (existingRows[0]) {
+        return res.status(409).json({ error: "A user with this email already exists" });
+      }
+
+      const passwordHash = await hashAccountPassword(password);
+      const [result]: any = await db.execute(
+        "INSERT INTO users (email, password, name, role, auth_source) VALUES (?, ?, ?, ?, ?)",
+        [email, passwordHash, name, requestedRole, "admin_created"]
+      );
+      await createAdminNotification(db, {
+        type: "info",
+        title: "New user created",
+        message: `${email} was created by ${actorUser.email}.`,
+        entityType: "user",
+        entityId: result.insertId,
+        actorUserId: actorUser.id
+      });
+
+      res.status(201).json({
+        id: result.insertId,
+        email,
+        name,
+        role: requestedRole,
+        auth_source: "admin_created",
+        suspended_at: null,
+        suspended_by: null,
+        created_at: new Date().toISOString(),
+        has_password: 1,
+        flipbook_count: 0
+      });
+    } catch (err) {
+      console.error("POST /api/admin/users - Error:", err);
+      res.status(500).json({ error: "Failed to create user" });
+    }
+  });
+
+  app.get("/api/admin/flipbooks", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute(`
+        SELECT
+          f.id,
+          f.name,
+          f.created_at,
+          f.updated_at,
+          COALESCE(f.view_count, 0) AS view_count,
+          COALESCE(f.total_pages_viewed, 0) AS total_pages_viewed,
+          COALESCE(f.completed_count, 0) AS completed_count,
+          COALESCE(f.replacement_count, 0) AS replacement_count,
+          u.email as owner_email,
+          u.id as owner_id
+        FROM flipbooks f
+        JOIN users u ON f.user_id = u.id
+        ORDER BY f.created_at DESC
+      `);
+      res.json(rows);
+    } catch (err) {
+      res.status(500).json({ error: "Failed to fetch all flipbooks" });
+    }
+  });
+
+  app.get("/api/admin/presence", requireAdminApiKey, (req, res) => {
+    const windowSeconds = clampPresenceWindowSeconds(req.query.window, ADMIN_PRESENCE_WINDOW_SECONDS);
+    const snapshot = snapshotPresence(windowSeconds * 1000);
+    const total = Object.values(snapshot).reduce((sum, count) => sum + count, 0);
+    res.json({ windowSeconds, total, counts: snapshot });
+  });
+
+  app.get("/api/admin/notifications", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const unreadOnly = normalizeBooleanFlag(req.query.unread, false);
+    const limit = Math.max(1, Math.min(Number(req.query.limit) || 50, 100));
+
+    try {
+      const [rows]: any = await db.execute(
+        `
+          SELECT
+            id,
+            type,
+            title,
+            message,
+            entity_type,
+            entity_id,
+            actor_user_id,
+            created_at,
+            read_at
+          FROM admin_notifications
+          ${unreadOnly ? "WHERE read_at IS NULL" : ""}
+          ORDER BY created_at DESC
+          LIMIT ${limit}
+        `
+      );
+
+      res.json((rows || []).map((row: any) => ({
+        id: row.id,
+        type: row.type || "info",
+        title: row.title,
+        message: row.message,
+        entityType: row.entity_type || null,
+        entityId: row.entity_id || null,
+        actorUserId: row.actor_user_id || null,
+        timestamp: row.created_at,
+        read: Boolean(row.read_at)
+      })));
+    } catch (err) {
+      console.error("GET /api/admin/notifications - Error:", err);
+      res.status(500).json({ error: "Failed to fetch notifications" });
+    }
+  });
+
+  app.post("/api/admin/notifications/read", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const ids = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((id: unknown) => Number(id)).filter((id: number) => Number.isInteger(id) && id > 0)
+        : [];
+
+      if (ids.length > 0) {
+        await db.query(
+          "UPDATE admin_notifications SET read_at = COALESCE(read_at, NOW()) WHERE id IN (?)",
+          [ids]
+        );
+      } else {
+        await db.execute("UPDATE admin_notifications SET read_at = COALESCE(read_at, NOW()) WHERE read_at IS NULL");
+      }
+
+      res.json({ success: true });
+    } catch (err) {
+      console.error("POST /api/admin/notifications/read - Error:", err);
+      res.status(500).json({ error: "Failed to mark notifications as read" });
+    }
+  });
+
+  app.post("/api/admin/users/:id/role", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const userId = Number(req.params.id);
+    const nextRole = req.body?.role;
+    const actorUserId = Number(req.body?.actorUserId);
+
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: "Invalid user id" });
+    }
+
+    if (!Number.isInteger(actorUserId) || actorUserId <= 0) {
+      return res.status(400).json({ error: "Valid acting admin user is required" });
+    }
+
+    if (!isUserRole(nextRole)) {
+      return res.status(400).json({ error: "Role must be user, admin, or superadmin" });
+    }
+
+    try {
+      const actorUser = await getActorUser(db, actorUserId);
+      if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+        return res.status(403).json({ error: "Only admins can manage roles" });
+      }
+
+      if (actorUser.role !== "superadmin") {
+        return res.status(403).json({ error: "Only the superadmin can change admin roles" });
+      }
+
+      const [rows]: any = await db.execute("SELECT id, email, role FROM users WHERE id = ?", [userId]);
+      const targetUser = rows[0];
+      if (!targetUser) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      if (targetUser.role === "superadmin" && nextRole !== "superadmin") {
+        return res.status(400).json({ error: "The superadmin role cannot be removed" });
+      }
+
+      if (isAdminRole(targetUser.role) && !isAdminRole(nextRole)) {
+        const [adminRows]: any = await db.execute("SELECT COUNT(*) AS count FROM users WHERE role IN ('admin', 'superadmin')");
+        const adminCount = Number(adminRows?.[0]?.count || 0);
+        if (adminCount <= 1) {
+          return res.status(400).json({ error: "At least one admin must remain" });
+        }
+      }
+
+      await db.execute("UPDATE users SET role = ? WHERE id = ?", [nextRole, userId]);
+      res.json({
+        id: targetUser.id,
+        email: targetUser.email,
+        role: nextRole
+      });
+    } catch (err) {
+      console.error(`POST /api/admin/users/${req.params.id}/role - Error:`, err);
+      res.status(500).json({ error: "Failed to update user role" });
+    }
+  });
+
+  app.post("/api/admin/users/:id/password", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const userId = Number(req.params.id);
+    const actorUserId = Number(req.body?.actorUserId);
+    const password = normalizePassword(req.body?.password);
+
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: "Invalid user id" });
+    }
+
+    if (password.length < PASSWORD_MIN_LENGTH) {
+      return res.status(400).json({ error: `Password must be at least ${PASSWORD_MIN_LENGTH} characters` });
+    }
+
+    try {
+      const actorUser = await getActorUser(db, actorUserId);
+      if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+        return res.status(403).json({ error: "Only active admins can set passwords" });
+      }
+
+      const [rows]: any = await db.execute("SELECT id, email, role FROM users WHERE id = ?", [userId]);
+      const targetUser = rows[0];
+      if (!targetUser) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      if (isAdminRole(targetUser.role) && actorUser.role !== "superadmin") {
+        return res.status(403).json({ error: "Only the superadmin can set passwords for admin accounts" });
+      }
+
+      const passwordHash = await hashAccountPassword(password);
+      await db.execute("UPDATE users SET password = ? WHERE id = ?", [passwordHash, userId]);
+
+      res.json({
+        id: targetUser.id,
+        email: targetUser.email,
+        has_password: 1
+      });
+    } catch (err) {
+      console.error(`POST /api/admin/users/${req.params.id}/password - Error:`, err);
+      res.status(500).json({ error: "Failed to update user password" });
+    }
+  });
+
+  app.post("/api/admin/users/:id/suspension", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const userId = Number(req.params.id);
+    const actorUserId = Number(req.body?.actorUserId);
+    const suspended = Boolean(req.body?.suspended);
+
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: "Invalid user id" });
+    }
+
+    try {
+      const actorUser = await getActorUser(db, actorUserId);
+      if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+        return res.status(403).json({ error: "Only active admins can suspend users" });
+      }
+
+      const [rows]: any = await db.execute("SELECT id, email, role, suspended_at FROM users WHERE id = ?", [userId]);
+      const targetUser = rows[0];
+      if (!targetUser) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      if (targetUser.id === actorUser.id) {
+        return res.status(400).json({ error: "You cannot suspend your own account" });
+      }
+
+      if (targetUser.role === "superadmin" && actorUser.role !== "superadmin") {
+        return res.status(403).json({ error: "Only a superadmin can suspend another superadmin" });
+      }
+
+      if (isAdminRole(targetUser.role) && actorUser.role !== "superadmin") {
+        return res.status(403).json({ error: "Only a superadmin can suspend admin accounts" });
+      }
+
+      if (suspended && isAdminRole(targetUser.role)) {
+        const [adminRows]: any = await db.execute(
+          "SELECT COUNT(*) AS count FROM users WHERE role IN ('admin', 'superadmin') AND suspended_at IS NULL"
+        );
+        const activeAdminCount = Number(adminRows?.[0]?.count || 0);
+        if (activeAdminCount <= 1) {
+          return res.status(400).json({ error: "At least one active admin must remain" });
+        }
+      }
+
+      if (suspended) {
+        await db.execute("UPDATE users SET suspended_at = NOW(), suspended_by = ? WHERE id = ?", [actorUser.id, userId]);
+        await createAdminNotification(db, {
+          type: "warning",
+          title: "User disabled",
+          message: `${targetUser.email} was disabled by ${actorUser.email}.`,
+          entityType: "user",
+          entityId: targetUser.id,
+          actorUserId: actorUser.id
+        });
+      } else {
+        await db.execute("UPDATE users SET suspended_at = NULL, suspended_by = NULL WHERE id = ?", [userId]);
+        await createAdminNotification(db, {
+          type: "info",
+          title: "User restored",
+          message: `${targetUser.email} was restored by ${actorUser.email}.`,
+          entityType: "user",
+          entityId: targetUser.id,
+          actorUserId: actorUser.id
+        });
+      }
+
+      res.json({
+        id: targetUser.id,
+        email: targetUser.email,
+        role: targetUser.role,
+        suspended
+      });
+    } catch (err) {
+      console.error(`POST /api/admin/users/${req.params.id}/suspension - Error:`, err);
+      res.status(500).json({ error: "Failed to update user suspension" });
+    }
+  });
+
+  app.delete("/api/admin/users/:id", requireAdminApiKey, async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const userId = Number(req.params.id);
+    const actorUserId = Number(req.body?.actorUserId || req.query.actorUserId);
+
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: "Invalid user id" });
+    }
+
+    try {
+      const actorUser = await getActorUser(db, actorUserId);
+      if (!actorUser || actorUser.role !== "superadmin" || actorUser.suspended_at) {
+        return res.status(403).json({ error: "Only an active superadmin can delete users" });
+      }
+
+      const [rows]: any = await db.execute("SELECT id, email, role FROM users WHERE id = ?", [userId]);
+      const targetUser = rows[0];
+      if (!targetUser) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      if (targetUser.id === actorUser.id) {
+        return res.status(400).json({ error: "You cannot delete your own account" });
+      }
+
+      if (targetUser.role === "superadmin") {
+        return res.status(400).json({ error: "Superadmin accounts cannot be deleted here" });
+      }
+
+      const [flipbookRows]: any = await db.execute("SELECT COUNT(*) AS count FROM flipbooks WHERE user_id = ?", [userId]);
+      const flipbookCount = Number(flipbookRows?.[0]?.count || 0);
+      if (flipbookCount > 0) {
+        return res.status(400).json({
+          error: `This user owns ${flipbookCount} flipbook${flipbookCount === 1 ? "" : "s"}. Transfer or delete those flipbooks before deleting the user.`
+        });
+      }
+
+      await db.execute("DELETE FROM users WHERE id = ?", [userId]);
+      await createAdminNotification(db, {
+        type: "warning",
+        title: "User deleted",
+        message: `${targetUser.email} was deleted by ${actorUser.email}.`,
+        entityType: "user",
+        entityId: targetUser.id,
+        actorUserId: actorUser.id
+      });
+
+      res.json({ success: true, id: targetUser.id, email: targetUser.email });
+    } catch (err) {
+      console.error(`DELETE /api/admin/users/${req.params.id} - Error:`, err);
+      res.status(500).json({ error: "Failed to delete user" });
+    }
+  });
+
+  app.post("/api/admin/impersonate", requireAdminApiKey, async (req, res) => {
+    const { userId } = req.body;
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute("SELECT * FROM users WHERE id = ?", [userId]);
+      const user = rows[0];
+      if (user) {
+        if (user.suspended_at) {
+          return res.status(403).json({ error: "Cannot impersonate a suspended user" });
+        }
+        res.json({
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          authSource: user.auth_source || null,
+          impersonated: true,
+          planId: user.external_plan_id || null,
+          planName: user.external_plan_name || null,
+          maxFlipbooks: userFlipbooksLimit(user),
+          flipbooksLimit: userFlipbooksLimit(user),
+          editPdfDirectly: Boolean(user.edit_pdf_directly)
+        });
+      } else {
+        res.status(404).json({ error: "User not found" });
+      }
+    } catch (err) {
+      res.status(500).json({ error: "Impersonation failed" });
+    }
+  });
+
+  // Flipbook Routes
+  app.get("/api/storage/:id/:page", async (req, res) => {
+    if (!fs.existsSync(CONFIG_PATH)) return res.status(404).json({ error: "Not configured" });
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const { id, page } = req.params;
+    const bookDir = path.join(config.storagePath, id);
+    const filePath = pickStoredPageFile(bookDir, page, req.query.w);
+    
+    if (filePath) {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("Vary", "Accept");
+      res.sendFile(filePath);
+    } else {
+      res.status(404).send("Page not found");
+    }
+  });
+
+  app.post("/api/flipbooks", async (req, res) => {
+    const { userId, name, pages, settings, overlays, texts, ocr, textEdits } = req.body;
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+    
+    if (!userId) {
+      return res.status(400).json({ error: "User ID is required" });
+    }
+    
+    const uId = parseInt(userId.toString());
+    const id = Math.random().toString(36).substring(2, 15);
+    const startTime = Date.now();
+    
+    try {
+      const [userRows]: any = await db.execute(
+        "SELECT id, email, auth_source, external_plan_name, COALESCE(flipbooks_limit, max_flipbooks) AS flipbooks_limit, max_flipbooks, edit_pdf_directly FROM users WHERE id = ?",
+        [uId]
+      );
+      const owner = userRows[0];
+      if (!owner) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      if (Array.isArray(textEdits) && textEdits.length > 0 && !Boolean(owner.edit_pdf_directly)) {
+        return res.status(403).json({
+          error: `Your ${owner.external_plan_name || "current"} plan does not include Edit PDF directly. Upgrade in Seamless QR Code to use direct PDF editing.`,
+          code: "EDIT_PDF_DIRECTLY_DISABLED",
+          planName: owner.external_plan_name || null,
+          editPdfDirectly: false,
+          authSource: owner.auth_source || null
+        });
+      }
+
+      const maxFlipbooks = owner.flipbooks_limit ?? null;
+      if (maxFlipbooks !== null) {
+        const [countRows]: any = await db.execute(
+          "SELECT COUNT(*) AS count FROM flipbooks WHERE user_id = ?",
+          [uId]
+        );
+        const currentCount = Number(countRows?.[0]?.count || 0);
+        if (currentCount >= Number(maxFlipbooks)) {
+          return res.status(403).json({
+            error: `Your ${owner.external_plan_name || "current"} plan allows up to ${maxFlipbooks} flipbook${Number(maxFlipbooks) === 1 ? "" : "s"}. Upgrade in Seamless QR Code to create more flipbooks.`,
+            code: "PLAN_LIMIT_REACHED",
+            currentFlipbooks: currentCount,
+            maxFlipbooks: Number(maxFlipbooks),
+            flipbooksLimit: Number(maxFlipbooks),
+            planName: owner.external_plan_name || null,
+            authSource: owner.auth_source || null
+          });
+        }
+      }
+
+      // Create flipbook directory
+      const bookDir = path.join(config.storagePath, id);
+      if (!fs.existsSync(bookDir)) {
+        fs.mkdirSync(bookDir, { recursive: true });
+      }
+
+      const pageData = await writeOptimizedPageSet(bookDir, pages);
+
+      const pagesJson = JSON.stringify(pageData);
+      const settingsJson = JSON.stringify(settings || {});
+      const overlaysJson = JSON.stringify(overlays || []);
+      const textsJson = JSON.stringify(texts || []);
+      const ocrJson = JSON.stringify(ocr || []);
+      const textEditsJson = JSON.stringify(textEdits || []);
+      await db.execute(
+        "INSERT INTO flipbooks (id, user_id, name, pages_json, settings_json, overlays_json, texts_json, ocr_json, text_edits_json, content_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())",
+        [id, uId, name, pagesJson, settingsJson, overlaysJson, textsJson, ocrJson, textEditsJson]
+      );
+      await recordTextEditSession(db, id, uId, textEdits || []);
+      
+      const duration = Date.now() - startTime;
+      console.log(`POST /api/flipbooks - Save successful in ${duration}ms`);
+
+      // --- REVERSE SYNC (ChatGPT Suggestion #8) ---
+      // Automatically notify Seamless Qr Code to add a block/link
+      const flipbookUrl = `${req.protocol}://${req.get('host')}/view/${id}`;
+      if (config.ssoEnabled && config.biolinksUrl && config.biolinksApiKey) {
+        try {
+          // We notify the main SaaS about the new flipbook
+          await fetch(`${config.biolinksUrl}/api/external/sync-block`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${config.biolinksApiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              user_id: uId,
+              type: 'flipbook',
+              title: name,
+              url: flipbookUrl,
+              flipbook_id: id
+            })
+          });
+          console.log(`[Sync] Successfully notified Seamless Qr Code about flipbook ${id}`);
+        } catch (syncErr) {
+          console.error("[Sync] Failed to notify Seamless Qr Code:", syncErr);
+        }
+      }
+
+      res.json({ id, name });
+    } catch (err) {
+      console.error(`POST /api/flipbooks - Save failed:`, err);
+      res.status(500).json({ error: "Failed to save flipbook" });
+    }
+  });
+
+  app.get("/api/flipbooks", async (req, res) => {
+    const userId = req.query.userId;
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    if (!userId) {
+      return res.status(400).json({ error: "User ID is required" });
+    }
+
+    try {
+      const uId = parseInt(userId.toString());
+      const [flipbooks]: any = await db.execute(
+        "SELECT id, name, created_at, COALESCE(content_updated_at, created_at) AS updated_at, view_count, total_view_time, total_pages_viewed, completed_count FROM flipbooks WHERE user_id = ? ORDER BY COALESCE(content_updated_at, created_at) DESC",
+        [uId]
+      );
+      res.json(flipbooks.map((flipbook: any) => ({
+        ...flipbook,
+        thumbnailUrl: `/api/storage/${flipbook.id}/0?w=360`
+      })));
+    } catch (err) {
+      console.error(`GET /api/flipbooks - Error:`, err);
+      res.status(500).json({ error: "Failed to fetch flipbooks" });
+    }
+  });
+
+  app.get("/api/flipbooks/:id/download", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute("SELECT id, name, pages_json, text_edits_json FROM flipbooks WHERE id = ?", [req.params.id]);
+      const flipbook = rows[0];
+      if (!flipbook) return res.status(404).json({ error: "Flipbook not found" });
+
+      const config = fs.existsSync(CONFIG_PATH) ? JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8")) : null;
+      if (!config?.storagePath) return res.status(500).json({ error: "Storage is not configured" });
+
+      const bookDir = path.join(config.storagePath, req.params.id);
+      const pages = JSON.parse(flipbook.pages_json || "[]") as StoredPage[];
+      const textEdits = flipbook.text_edits_json ? JSON.parse(flipbook.text_edits_json) : [];
+      const pdf = await createDownloadPdf(bookDir, pages, flipbook.name || "Flipbook", textEdits);
+      const filename = sanitizeDownloadFilename(flipbook.name);
+
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Cache-Control", "no-store");
+      res.send(pdf);
+    } catch (err) {
+      console.error(`GET /api/flipbooks/${req.params.id}/download - Error:`, err);
+      res.status(500).json({ error: "Failed to download PDF" });
+    }
+  });
+
+  app.get("/api/flipbooks/:id", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute("SELECT * FROM flipbooks WHERE id = ?", [req.params.id]);
+      const flipbook = rows[0];
+      if (flipbook) {
+        const config = fs.existsSync(CONFIG_PATH) ? JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8")) : null;
+        let pagesMetadata = JSON.parse(flipbook.pages_json) as StoredPage[];
+        if (config?.storagePath) {
+          const bookDir = path.join(config.storagePath, req.params.id);
+          scheduleStoredPageBackfill(req.params.id, bookDir, pagesMetadata, db);
+        }
+        const pages = pagesMetadata.map((p: any, index: number) => {
+          const variants = Array.isArray(p.variants) ? p.variants : [];
+          const srcSet = variants
+            .filter((variant: any) => variant?.width)
+            .sort((a: any, b: any) => Number(a.width) - Number(b.width))
+            .map((variant: any) => `/api/storage/${req.params.id}/${index}?w=${variant.width} ${variant.width}w`)
+            .join(", ");
+          const fallbackWidth = variants[variants.length - 1]?.width || p.width || 1440;
+          return {
+            dataUrl: `/api/storage/${req.params.id}/${index}?w=${fallbackWidth}`,
+            srcSet,
+            sizes: "(max-width: 768px) 96vw, (max-width: 1280px) 90vw, 1200px",
+            width: p.width || null,
+            height: p.height || null
+          };
+        });
+        const settings = flipbook.settings_json ? JSON.parse(flipbook.settings_json) : {};
+        const overlays = flipbook.overlays_json ? JSON.parse(flipbook.overlays_json) : [];
+        const texts = flipbook.texts_json ? JSON.parse(flipbook.texts_json) : [];
+        const ocr = flipbook.ocr_json ? JSON.parse(flipbook.ocr_json) : [];
+        const textEdits = flipbook.text_edits_json ? JSON.parse(flipbook.text_edits_json) : [];
+        
+        res.json({
+          ...flipbook,
+          pages: pages,
+          settings,
+          overlays,
+          texts,
+          ocr,
+          textEdits
+        });
+      } else {
+        res.status(404).json({ error: "Flipbook not found" });
+      }
+    } catch (err) {
+      console.error(`GET /api/flipbooks/${req.params.id} - Error:`, err);
+      res.status(500).json({ error: "Failed to fetch flipbook details" });
+    }
+  });
+
+  app.post("/api/flipbooks/:id/analytics", async (req, res) => {
+    const { durationMs, pagesViewed, completed, countView, sessionDurationMs, sessionPagesViewed } = req.body;
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const duration = Number(durationMs) || 0;
+      const pages = Number(pagesViewed) || 0;
+      const shouldCountView = countView !== false;
+      const viewInc = shouldCountView ? 1 : 0;
+      const completedCount = shouldCountView && completed ? 1 : 0;
+
+      await db.execute(
+        "UPDATE flipbooks SET view_count = COALESCE(view_count, 0) + ?, total_view_time = COALESCE(total_view_time, 0) + ?, total_pages_viewed = COALESCE(total_pages_viewed, 0) + ?, completed_count = COALESCE(completed_count, 0) + ?, updated_at = updated_at WHERE id = ?",
+        [viewInc, duration, pages, completedCount, req.params.id]
+      );
+
+      if (shouldCountView) {
+        const eventDuration = Math.max(0, Number(sessionDurationMs) || duration);
+        const eventPagesViewed = Math.max(0, Number(sessionPagesViewed) || pages);
+        await db.execute(
+          "INSERT INTO flipbook_view_events (flipbook_id, duration_ms, pages_viewed, completed) VALUES (?, ?, ?, ?)",
+          [req.params.id, eventDuration, eventPagesViewed, completed ? 1 : 0]
+        );
+      }
+
+      res.json({ success: true });
+    } catch (err) {
+      console.error(`POST /api/flipbooks/${req.params.id}/analytics - Error:`, err);
+      res.status(500).json({ error: "Failed to update analytics" });
+    }
+  });
+
+  app.post("/api/flipbooks/:id/presence", (req, res) => {
+    const { viewerId } = req.body || {};
+    if (!viewerId) {
+      return res.status(400).json({ error: "viewerId is required" });
+    }
+    const count = touchPresence(req.params.id, String(viewerId));
+    res.json({ count, windowSeconds: VIEWER_PRESENCE_WINDOW_SECONDS });
+  });
+
+  app.get("/api/flipbooks/:id/presence", (req, res) => {
+    const windowSeconds = clampPresenceWindowSeconds(req.query.window, VIEWER_PRESENCE_WINDOW_SECONDS);
+    const count = prunePresence(req.params.id, windowSeconds * 1000);
+    res.json({ count, windowSeconds });
+  });
+
+  app.get("/api/flipbooks/:id/analytics", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute(
+        "SELECT view_count, total_view_time, total_pages_viewed, completed_count FROM flipbooks WHERE id = ?",
+        [req.params.id]
+      );
+      const stats = rows[0];
+      if (!stats) return res.status(404).json({ error: "Flipbook not found" });
+
+      const viewCount = stats.view_count || 0;
+      const avgViewTimeMs = viewCount ? Math.round(stats.total_view_time / viewCount) : 0;
+      const avgPagesViewed = viewCount ? Number((stats.total_pages_viewed / viewCount).toFixed(1)) : 0;
+      const completionRate = viewCount ? Number(((stats.completed_count / viewCount) * 100).toFixed(1)) : 0;
+
+      res.json({
+        viewCount,
+        avgViewTimeMs,
+        avgPagesViewed,
+        completionRate
+      });
+    } catch (err) {
+      console.error(`GET /api/flipbooks/${req.params.id}/analytics - Error:`, err);
+      res.status(500).json({ error: "Failed to fetch analytics" });
+    }
+  });
+
+  // Public stats endpoint for 66biolinks integration
+  app.get("/api/stats/flipbooks", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      // Get flipbook count
+      const [flipbookCount]: any = await db.execute(
+        "SELECT COUNT(*) as count FROM flipbooks"
+      );
+
+      // Get total views
+      const [viewsData]: any = await db.execute(
+        "SELECT SUM(view_count) as total_views FROM flipbooks"
+      );
+
+      // Get total pages viewed
+      const [pagesData]: any = await db.execute(
+        "SELECT SUM(total_pages_viewed) as total_pages FROM flipbooks"
+      );
+
+      // Get recent flipbooks (last 7 days)
+      const [recentData]: any = await db.execute(
+        "SELECT COUNT(*) as count FROM flipbooks WHERE created_at > DATE_SUB(NOW(), INTERVAL 7 DAY)"
+      );
+
+      // Get total users
+      const [usersData]: any = await db.execute(
+        "SELECT COUNT(*) as count FROM users"
+      );
+
+      res.json({
+        flipbooks: flipbookCount[0]?.count || 0,
+        total_views: viewsData[0]?.total_views || 0,
+        total_pages_viewed: pagesData[0]?.total_pages || 0,
+        recent_flipbooks_7d: recentData[0]?.count || 0,
+        total_users: usersData[0]?.count || 0,
+        timestamp: new Date().toISOString()
+      });
+    } catch (err) {
+      console.error(`GET /api/stats/flipbooks - Error:`, err);
+      res.status(500).json({ error: "Failed to fetch statistics" });
+    }
+  });
+
+  // Per-user flipbook count endpoint for 66biolinks
+  app.get("/api/stats/user-flipbooks", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const email = req.query.email;
+      
+      if (!email || typeof email !== "string") {
+        return res.status(400).json({ error: "Email parameter is required" });
+      }
+
+      // Get user
+      const [users]: any = await db.execute(
+        "SELECT id FROM users WHERE email = ?",
+        [email]
+      );
+
+      if (!users[0]) {
+        return res.status(404).json({ flipbooks: 0, message: "User not found" });
+      }
+
+      const userId = users[0].id;
+
+      // Get flipbook count for this user
+      const [flipbooks]: any = await db.execute(
+        "SELECT COUNT(*) as count FROM flipbooks WHERE user_id = ?",
+        [userId]
+      );
+
+      // Get total views for this user's flipbooks
+      const [viewsData]: any = await db.execute(
+        "SELECT SUM(view_count) as total_views FROM flipbooks WHERE user_id = ?",
+        [userId]
+      );
+
+      // Get users's flipbooks list
+      const [flipbooksList]: any = await db.execute(
+        "SELECT id, name, view_count, created_at FROM flipbooks WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10",
+        [userId]
+      );
+
+      res.json({
+        email,
+        user_id: userId,
+        flipbooks: flipbooks[0]?.count || 0,
+        total_views: viewsData[0]?.total_views || 0,
+        recent_flipbooks: flipbooksList,
+        timestamp: new Date().toISOString()
+      });
+    } catch (err) {
+      console.error(`GET /api/stats/user-flipbooks - Error:`, err);
+      res.status(500).json({ error: "Failed to fetch user statistics" });
+    }
+  });
+
+  app.delete("/api/flipbooks/:id", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+      const bookDir = path.join(config.storagePath, req.params.id);
+      if (fs.existsSync(bookDir)) {
+        fs.rmSync(bookDir, { recursive: true, force: true });
+      }
+      await db.execute("DELETE FROM flipbooks WHERE id = ?", [req.params.id]);
+      res.json({ success: true });
+    } catch (err) {
+      console.error(`DELETE /api/flipbooks/${req.params.id} - Delete failed:`, err);
+      res.status(500).json({ error: "Failed to delete flipbook" });
+    }
+  });
+
+  app.patch("/api/flipbooks/:id", async (req, res) => {
+    const { name } = req.body;
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      await db.execute("UPDATE flipbooks SET name = ?, content_updated_at = NOW() WHERE id = ?", [name, req.params.id]);
+      res.json({ success: true });
+    } catch (err) {
+      console.error(`PATCH /api/flipbooks/${req.params.id} - Rename failed:`, err);
+      res.status(500).json({ error: "Failed to rename flipbook" });
+    }
+  });
+
+  app.put("/api/flipbooks/:id", async (req, res) => {
+    const { userId, name, pages, settings, overlays, texts, ocr, textEdits } = req.body;
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [existingRows]: any = await db.execute(
+        `SELECT f.id, f.user_id, f.text_edits_json,
+                u.auth_source, u.external_plan_name,
+                COALESCE(u.flipbooks_limit, u.max_flipbooks) AS flipbooks_limit,
+                u.edit_pdf_directly
+         FROM flipbooks f
+         LEFT JOIN users u ON u.id = f.user_id
+         WHERE f.id = ?`,
+        [req.params.id]
+      );
+      const existingFlipbook = existingRows[0];
+      if (!existingFlipbook) {
+        return res.status(404).json({ error: "Flipbook not found" });
+      }
+      if (!Boolean(existingFlipbook.edit_pdf_directly)) {
+        return res.status(403).json({
+          error: `Your ${existingFlipbook.external_plan_name || "current"} plan does not include Edit PDF directly. Upgrade in Seamless QR Code to edit PDFs directly.`,
+          code: "EDIT_PDF_DIRECTLY_DISABLED",
+          planName: existingFlipbook.external_plan_name || null,
+          editPdfDirectly: false,
+          authSource: existingFlipbook.auth_source || null
+        });
+      }
+
+      const settingsJson = JSON.stringify(settings || {});
+      const overlaysJson = JSON.stringify(overlays || []);
+      const textsJson = JSON.stringify(texts || []);
+      const ocrJson = JSON.stringify(ocr || []);
+      const textEditsJson = JSON.stringify(textEdits || []);
+      const textEditsChanged = haveTextEditsChanged(existingFlipbook.text_edits_json, textEdits || []);
+      const textEditActorId = Number.isInteger(Number(userId)) && Number(userId) > 0
+        ? Number(userId)
+        : Number(existingFlipbook.user_id) || null;
+      const shouldUpdatePages =
+        Array.isArray(pages) &&
+        pages.length > 0 &&
+        pages.every((page: any) => typeof page?.dataUrl === 'string' && page.dataUrl.startsWith('data:image/'));
+
+      // Update files if pages provided
+      if (shouldUpdatePages) {
+        const bookDir = path.join(config.storagePath, req.params.id);
+        const tempDir = `${bookDir}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        fs.mkdirSync(tempDir, { recursive: true });
+
+        let pageData: StoredPage[] = [];
+        try {
+          pageData = await writeOptimizedPageSet(tempDir, pages);
+          replaceDirectoryContents(tempDir, bookDir);
+        } finally {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+
+        const pagesJson = JSON.stringify(pageData);
+        await db.execute(
+          "UPDATE flipbooks SET name = ?, pages_json = ?, settings_json = ?, overlays_json = ?, texts_json = ?, ocr_json = ?, text_edits_json = ?, replacement_count = COALESCE(replacement_count, 0) + 1, content_updated_at = NOW() WHERE id = ?",
+          [name, pagesJson, settingsJson, overlaysJson, textsJson, ocrJson, textEditsJson, req.params.id]
+        );
+        try {
+          await db.execute(
+            "INSERT INTO flipbook_replacement_events (flipbook_id) VALUES (?)",
+            [req.params.id]
+          );
+        } catch (eventErr) {
+          console.warn(`[Replacement] Failed to record replacement event for ${req.params.id}:`, eventErr);
+        }
+      } else {
+        await db.execute(
+          "UPDATE flipbooks SET name = ?, settings_json = ?, overlays_json = ?, texts_json = ?, ocr_json = ?, text_edits_json = ?, content_updated_at = NOW() WHERE id = ?",
+          [name, settingsJson, overlaysJson, textsJson, ocrJson, textEditsJson, req.params.id]
+        );
+      }
+      if (textEditsChanged) {
+        await recordTextEditSession(db, req.params.id, textEditActorId, textEdits || []);
+      }
+      res.json({ success: true });
+    } catch (err) {
+      console.error(`PUT /api/flipbooks/${req.params.id} - Update failed:`, err);
+      const message = err instanceof Error ? err.message : "Unknown update error";
+      res.status(500).json({ error: "Failed to update flipbook", detail: message });
+    }
+  });
+
+  // Vite middleware for development
+  const possibleDistPaths = [
+    path.join(__dirname, "dist"),
+    path.join(__dirname, "public"),
+    path.join(process.cwd(), "dist"),
+    path.join(process.cwd(), "public")
+  ];
+
+  let distPath = possibleDistPaths.find(p => fs.existsSync(p)) || possibleDistPaths[0];
+  const isProduction = process.env.NODE_ENV === "production" || fs.existsSync(distPath);
+
+  console.log(`[Startup] NODE_ENV: ${process.env.NODE_ENV}`);
+  console.log(`[Startup] Working Dir: ${process.cwd()}`);
+  console.log(`[Startup] __dirname: ${__dirname}`);
+  console.log(`[Startup] Selected distPath: ${distPath}`);
+  console.log(`[Startup] Dist folder exists: ${fs.existsSync(distPath)}`);
+
+  if (!isProduction) {
+    console.log("[Startup] Starting in Development mode...");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    console.log("[Startup] Starting in Production mode...");
+    
+    // Serve static files
+    app.use(express.static(distPath));
+
+    // Handle all other routes by serving index.html
+    app.get("*", (req, res) => {
+      const indexPath = path.join(distPath, "index.html");
+      
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+      } else {
+        // If we get here, the server is ALIVE but the files are missing
+        res.status(404).send(`
+          <h1>Server is Running!</h1>
+          <p>But I couldn't find your website files (index.html).</p>
+          <p><b>I was looking here:</b> <code>${indexPath}</code></p>
+          <hr>
+          <p><b>Troubleshooting:</b></p>
+          <ul>
+            <li>Ensure you ran <code>npm run build</code> on your computer.</li>
+            <li>Ensure the <code>dist</code> folder is uploaded inside your <code>flipbook_app</code> folder.</li>
+            <li>Current Working Directory: <code>${process.cwd()}</code></li>
+          </ul>
+        `);
+      }
+    });
+  }
+
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+startServer();
