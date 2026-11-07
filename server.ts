@@ -2451,6 +2451,124 @@ async function startServer() {
     }
   });
 
+  const handleFlipbookTransfer = async (req: express.Request, res: express.Response) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const flipbookId = req.params.id;
+    const actorUserId = Number(req.body?.actorUserId);
+    const targetEmail = normalizeEmail(req.body?.targetEmail);
+
+    if (!flipbookId) {
+      return res.status(400).json({ error: "Flipbook ID is required" });
+    }
+
+    if (!Number.isInteger(actorUserId) || actorUserId <= 0) {
+      return res.status(400).json({ error: "Valid acting admin user is required" });
+    }
+
+    if (!targetEmail || !targetEmail.includes("@")) {
+      return res.status(400).json({ error: "Valid target user email is required" });
+    }
+
+    try {
+      const actorUser = await getActorUser(db, actorUserId);
+      if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+        return res.status(403).json({ error: "Only active admins and superadmins can transfer flipbooks" });
+      }
+
+      const [flipbookRows]: any = await db.execute(
+        `SELECT f.id, f.name, f.user_id, u.email AS current_owner_email
+         FROM flipbooks f
+         JOIN users u ON f.user_id = u.id
+         WHERE f.id = ?`,
+        [flipbookId]
+      );
+      const flipbook = flipbookRows[0];
+      if (!flipbook) {
+        return res.status(404).json({ error: "Flipbook not found" });
+      }
+
+      const [userRows]: any = await db.execute(
+        `SELECT id, email, role, suspended_at, flipbooks_limit, max_flipbooks
+         FROM users
+         WHERE LOWER(email) = LOWER(?)`,
+        [targetEmail]
+      );
+      let targetUser = userRows[0];
+      let newlyCreated = false;
+      if (!targetUser) {
+        const tempPassword = "USER_" + Math.random().toString(36).substring(2, 12);
+        const passwordHash = await hashAccountPassword(tempPassword);
+        const [insertRes]: any = await db.execute(
+          "INSERT INTO users (email, password, name, role, auth_source) VALUES (?, ?, ?, ?, ?)",
+          [targetEmail, passwordHash, targetEmail.split("@")[0], "user", "transfer_created"]
+        );
+        targetUser = {
+          id: insertRes.insertId,
+          email: targetEmail,
+          role: "user",
+          suspended_at: null,
+          flipbooks_limit: null,
+          max_flipbooks: null
+        };
+        newlyCreated = true;
+      }
+
+      if (targetUser.suspended_at) {
+        return res.status(400).json({ error: `Cannot transfer flipbook to suspended user account "${targetUser.email}"` });
+      }
+
+      if (Number(targetUser.id) === Number(flipbook.user_id)) {
+        return res.status(400).json({ error: `This flipbook is already owned by "${targetUser.email}"` });
+      }
+
+      const limit = userFlipbooksLimit(targetUser);
+      if (limit !== null && limit > 0) {
+        const [countRows]: any = await db.execute(
+          "SELECT COUNT(*) AS count FROM flipbooks WHERE user_id = ?",
+          [targetUser.id]
+        );
+        const currentCount = Number(countRows?.[0]?.count || 0);
+        if (currentCount >= limit) {
+          return res.status(400).json({
+            error: `Target user "${targetUser.email}" has reached their maximum flipbook limit (${limit})`
+          });
+        }
+      }
+
+      await db.execute(
+        "UPDATE flipbooks SET user_id = ?, updated_at = NOW() WHERE id = ?",
+        [targetUser.id, flipbookId]
+      );
+
+      await createAdminNotification(db, {
+        type: "info",
+        title: "Flipbook Transferred",
+        message: `${actorUser.email} transferred flipbook "${flipbook.name}" from ${flipbook.current_owner_email} to ${targetUser.email}${newlyCreated ? ' (new account created)' : ''}`,
+        entityType: "flipbook",
+        entityId: flipbook.id,
+        actorUserId: actorUser.id
+      });
+
+      res.json({
+        success: true,
+        flipbookId: flipbook.id,
+        name: flipbook.name,
+        previousOwnerEmail: flipbook.current_owner_email,
+        newOwnerId: targetUser.id,
+        newOwnerEmail: targetUser.email,
+        newlyCreated
+      });
+    } catch (err) {
+      console.error(`POST /api/admin/flipbooks/${req.params.id}/transfer - Error:`, err);
+      res.status(500).json({ error: "Failed to transfer flipbook" });
+    }
+  };
+
+  app.post("/api/admin/flipbooks/:id/transfer", requireAdminApiKey, handleFlipbookTransfer);
+  app.post("/api/flipbooks/:id/transfer", handleFlipbookTransfer);
+
   app.get("/api/admin/presence", requireAdminApiKey, (req, res) => {
     const windowSeconds = clampPresenceWindowSeconds(req.query.window, ADMIN_PRESENCE_WINDOW_SECONDS);
     const snapshot = snapshotPresence(windowSeconds * 1000);

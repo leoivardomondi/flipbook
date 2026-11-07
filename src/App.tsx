@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import HTMLFlipBook from 'react-pageflip';
 import { usePdf } from './hooks/usePdf';
-import { Upload, ChevronLeft, ChevronRight, Maximize2, Minimize2, ZoomIn, ZoomOut, FileText, X, LogOut, Plus, Link as LinkIcon, Trash2, ArrowLeft, Loader2, Users, Shield, BarChart, UserCircle, Instagram, MessageCircle, Mail, Search, Share2, Download, SlidersHorizontal, Volume2, VolumeX, Eye, EyeOff, CheckCircle2, AlertTriangle, Info, Bell, KeyRound, UserPlus, Type as TypeIcon, Settings2, MousePointer2, LayoutDashboard, Database, RefreshCw, Plug, Code2, Wrench, Undo2, Redo2, Sparkles } from 'lucide-react';
+import { Upload, ChevronLeft, ChevronRight, Maximize2, Minimize2, ZoomIn, ZoomOut, FileText, X, LogOut, Plus, Link as LinkIcon, Trash2, ArrowLeft, Loader2, Users, Shield, BarChart, UserCircle, Instagram, MessageCircle, Mail, Search, Share2, Download, SlidersHorizontal, Volume2, VolumeX, Eye, EyeOff, CheckCircle2, AlertTriangle, Info, Bell, KeyRound, UserPlus, Type as TypeIcon, Settings2, MousePointer2, LayoutDashboard, Database, RefreshCw, Plug, Code2, Wrench, Undo2, Redo2, Sparkles, ArrowRightLeft } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from './utils/cn';
 import * as QRCode from 'qrcode';
@@ -1019,6 +1019,17 @@ function AppContent() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [zoom, setZoom] = useState(DEFAULT_VIEWER_ZOOM);
   const [creatorZoom, setCreatorZoom] = useState(1);
+  const [viewerPan, setViewerPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isViewerPanning, setIsViewerPanning] = useState(false);
+  const isViewerPanningRef = useRef(false);
+  const viewerPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const panStartRef = useRef<{ pointerX: number; pointerY: number; panX: number; panY: number } | null>(null);
+  const touchPanStartRef = useRef<{ pointerX: number; pointerY: number; panX: number; panY: number } | null>(null);
+  const hasPannedRef = useRef(false);
+  const viewerContentRef = useRef<HTMLDivElement>(null);
+  const [transferTarget, setTransferTarget] = useState<any | null>(null);
+  const [transferEmail, setTransferEmail] = useState('');
+  const [transferLoading, setTransferLoading] = useState(false);
   const [viewerViewport, setViewerViewport] = useState<ViewportSize>(EMPTY_VIEWPORT_SIZE);
   const [creatorViewport, setCreatorViewport] = useState<ViewportSize>(EMPTY_VIEWPORT_SIZE);
   const flipBookRef = useRef<any>(null);
@@ -1179,6 +1190,41 @@ function AppContent() {
   const creatorUsePortrait = resolvePortraitMode(creatorSettings.viewMode);
   const viewerUsePortrait = resolvePortraitMode(viewerSettings.viewMode);
   const getViewerDefaultZoom = () => clamp(Number(viewerSettings.defaultZoom) || DEFAULT_VIEWER_ZOOM, 0.5, 3);
+  useEffect(() => {
+    viewerPanRef.current = viewerPan;
+  }, [viewerPan]);
+  const clampPanForZoom = useCallback((pan: { x: number; y: number }, targetZoom: number) => {
+    const defaultZoom = clamp(Number(viewerSettings.defaultZoom) || DEFAULT_VIEWER_ZOOM, 0.5, 3);
+    if (targetZoom <= defaultZoom + 0.001) {
+      return { x: 0, y: 0 };
+    }
+    const container = scrollContainerRef.current;
+    const containerW = container ? container.clientWidth : window.innerWidth;
+    const containerH = container ? container.clientHeight : window.innerHeight;
+
+    let contentW = 0;
+    let contentH = 0;
+    if (viewerContentRef.current) {
+      contentW = viewerContentRef.current.offsetWidth;
+      contentH = viewerContentRef.current.offsetHeight;
+    }
+    if (!contentW || !contentH) {
+      contentW = containerW * 0.85;
+      contentH = containerH * 0.85;
+    }
+
+    const scaledW = contentW * targetZoom;
+    const scaledH = contentH * targetZoom;
+    const margin = 80;
+
+    const maxPanX = scaledW > containerW ? (scaledW - containerW) / 2 + margin : 40;
+    const maxPanY = scaledH > containerH ? (scaledH - containerH) / 2 + margin : 40;
+
+    return {
+      x: clamp(pan.x, -maxPanX, maxPanX),
+      y: clamp(pan.y, -maxPanY, maxPanY)
+    };
+  }, [viewerSettings.defaultZoom]);
   const getPageRatio = (page: any) => {
     const width = Number(page?.width) || 600;
     const height = Number(page?.height) || 850;
@@ -2518,7 +2564,23 @@ function AppContent() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (view !== 'viewer') return;
-      if (zoom > getViewerDefaultZoom() + 0.001) return;
+      if (zoom > getViewerDefaultZoom() + 0.001) {
+        const PAN_STEP = 50;
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setViewerPan((pan) => clampPanForZoom({ ...pan, x: pan.x + PAN_STEP }, zoom));
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setViewerPan((pan) => clampPanForZoom({ ...pan, x: pan.x - PAN_STEP }, zoom));
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setViewerPan((pan) => clampPanForZoom({ ...pan, y: pan.y + PAN_STEP }, zoom));
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setViewerPan((pan) => clampPanForZoom({ ...pan, y: pan.y - PAN_STEP }, zoom));
+        }
+        return;
+      }
       if (e.key === 'ArrowLeft') {
         if (viewerSettings.flipMode === 'flip') {
           flipBookRef.current?.pageFlip()?.flipPrev();
@@ -2557,6 +2619,7 @@ function AppContent() {
   const onFlip = (e: any) => {
     playFlipSound();
     setCurrentPage(e.data);
+    setViewerPan({ x: 0, y: 0 });
     if (view === 'viewer' && analyticsRef.current) {
       analyticsRef.current.pagesViewed.add(e.data);
       analyticsRef.current.lastPage = Math.max(analyticsRef.current.lastPage, e.data);
@@ -2564,7 +2627,11 @@ function AppContent() {
   };
 
   const handleZoom = (delta: number) => {
-    setZoom(prev => Math.min(Math.max(0.5, prev + delta), 3));
+    setZoom((prev) => {
+      const next = Math.min(Math.max(0.5, prev + delta), 3);
+      setViewerPan((pan) => clampPanForZoom(pan, next));
+      return next;
+    });
   };
 
   const handleCreatorZoom = (delta: number) => {
@@ -2577,8 +2644,80 @@ function AppContent() {
 
   const toggleDoubleTapZoom = () => {
     const defaultZoom = getViewerDefaultZoom();
-    setZoom((prev) => (prev > defaultZoom + 0.1 ? defaultZoom : Math.max(DOUBLE_TAP_VIEWER_ZOOM, defaultZoom + 0.4)));
+    setZoom((prev) => {
+      const next = prev > defaultZoom + 0.1 ? defaultZoom : Math.max(DOUBLE_TAP_VIEWER_ZOOM, defaultZoom + 0.4);
+      setViewerPan((pan) => clampPanForZoom(pan, next));
+      return next;
+    });
   };
+
+  const handleViewerMouseDown = (e: React.MouseEvent) => {
+    if (viewerSettings.flipMode === 'scroll') return;
+    const defaultZoom = getViewerDefaultZoom();
+    if (zoom <= defaultZoom + 0.001) return;
+    if (e.button !== 0) return;
+
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, textarea, audio, video')) return;
+
+    e.preventDefault();
+    isViewerPanningRef.current = true;
+    setIsViewerPanning(true);
+    hasPannedRef.current = false;
+    panStartRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      panX: viewerPanRef.current.x,
+      panY: viewerPanRef.current.y
+    };
+  };
+
+  const handleViewerWheel = (e: React.WheelEvent) => {
+    if (viewerSettings.flipMode === 'scroll') return;
+    const defaultZoom = getViewerDefaultZoom();
+    if (zoom <= defaultZoom + 0.001) return;
+
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const delta = -e.deltaY * 0.005;
+      handleZoom(delta);
+      return;
+    }
+
+    e.preventDefault();
+    const targetX = viewerPanRef.current.x - e.deltaX;
+    const targetY = viewerPanRef.current.y - e.deltaY;
+    setViewerPan(clampPanForZoom({ x: targetX, y: targetY }, zoom));
+  };
+
+  useEffect(() => {
+    const handleWindowMouseMove = (e: MouseEvent) => {
+      if (!isViewerPanningRef.current || !panStartRef.current) return;
+      const dx = e.clientX - panStartRef.current.pointerX;
+      const dy = e.clientY - panStartRef.current.pointerY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+        hasPannedRef.current = true;
+      }
+      const targetX = panStartRef.current.panX + dx;
+      const targetY = panStartRef.current.panY + dy;
+      setViewerPan(clampPanForZoom({ x: targetX, y: targetY }, zoom));
+    };
+
+    const handleWindowMouseUp = () => {
+      if (isViewerPanningRef.current) {
+        isViewerPanningRef.current = false;
+        setIsViewerPanning(false);
+        panStartRef.current = null;
+      }
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
+    };
+  }, [zoom, clampPanForZoom]);
 
   const setPinchLock = (active: boolean) => {
     isPinchingRef.current = active;
@@ -2601,6 +2740,7 @@ function AppContent() {
     const safeIndex = Number.isFinite(pageIndex) ? pageIndex : 0;
     const clamped = clamp(safeIndex, 0, Math.max(0, viewerPageCount - 1));
     setCurrentPage(clamped);
+    setViewerPan({ x: 0, y: 0 });
     if (viewerSettings.flipMode === 'flip') {
       const book = flipBookRef.current?.pageFlip?.();
       if (book) {
@@ -2710,6 +2850,187 @@ function AppContent() {
     setStatsData(null);
   };
 
+  const openTransferModal = (flipbook: any) => {
+    setTransferTarget(flipbook);
+    setTransferEmail('');
+    if (adminUsers.length === 0) {
+      fetch('/api/admin/api-key')
+        .then(r => r.ok ? r.json() : null)
+        .then(k => {
+          const key = k?.apiKey || adminApiKey;
+          if (key) setAdminApiKey(key);
+          return fetch('/api/admin/users', { headers: key ? { 'x-app-api-key': key } : {} });
+        })
+        .then(r => r?.ok ? r.json() : [])
+        .then(data => { if (Array.isArray(data)) setAdminUsers(data); })
+        .catch(() => {});
+    }
+  };
+
+  const closeTransferModal = () => {
+    if (transferLoading) return;
+    setTransferTarget(null);
+    setTransferEmail('');
+  };
+
+  const handleTransferSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transferTarget || !user?.id) return;
+    const targetEmail = transferEmail.trim().toLowerCase();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      notify('error', 'Please enter a valid target user email.');
+      return;
+    }
+    const currentOwner = transferTarget.owner_email || user.email;
+    if (currentOwner && currentOwner.toLowerCase() === targetEmail) {
+      notify('error', `This flipbook is already owned by ${targetEmail}.`);
+      return;
+    }
+
+    setTransferLoading(true);
+    try {
+      let currentApiKey = adminApiKey;
+      if (!currentApiKey) {
+        const keyRes = await fetch('/api/admin/api-key');
+        if (keyRes.ok) {
+          const keyData = await keyRes.json();
+          currentApiKey = keyData.apiKey;
+          setAdminApiKey(currentApiKey);
+        }
+      }
+
+      const res = await fetch(`/api/flipbooks/${transferTarget.id}/transfer`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(currentApiKey ? { 'x-app-api-key': currentApiKey } : {})
+        },
+        body: JSON.stringify({
+          targetEmail,
+          actorUserId: user.id
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to transfer flipbook');
+      }
+
+      notify(
+        'success',
+        data.newlyCreated
+          ? `Flipbook "${transferTarget.name}" transferred to ${targetEmail} (new account created)`
+          : `Flipbook "${transferTarget.name}" successfully transferred to ${targetEmail}`
+      );
+      closeTransferModal();
+
+      if (view === 'admin') {
+        fetchAdminData();
+      }
+      if (user?.id) {
+        fetchFlipbooks(user.id);
+      }
+    } catch (err: any) {
+      notify('error', err.message || 'Failed to transfer flipbook');
+    } finally {
+      setTransferLoading(false);
+    }
+  };
+
+  const TransferModal = () => (
+    <AnimatePresence>
+      {transferTarget && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50 backdrop-blur-sm"
+          onClick={closeTransferModal}
+        >
+          <motion.form
+            initial={{ scale: 0.95, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            exit={{ scale: 0.95, opacity: 0 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleTransferSubmit}
+            className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-200"
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                  <ArrowRightLeft className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Transfer Flipbook</h3>
+                  <p className="text-xs text-slate-500 truncate max-w-[220px]">{transferTarget.name}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeTransferModal}
+                className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4 my-5">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+                <span className="text-slate-400 block text-[10px] uppercase font-mono tracking-wider mb-0.5">Current Owner</span>
+                <span className="font-semibold text-slate-700 break-all">{transferTarget.owner_email || user?.email}</span>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-widest mb-1.5">
+                  New Owner Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={transferEmail}
+                  onChange={(e) => setTransferEmail(e.target.value)}
+                  placeholder="recipient@example.com"
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                  list="transfer-user-emails"
+                  autoFocus
+                />
+                <datalist id="transfer-user-emails">
+                  {adminUsers
+                    .filter((u) => u.email && u.email.toLowerCase() !== (transferTarget.owner_email || user?.email || '').toLowerCase())
+                    .map((u) => (
+                      <option key={u.id} value={u.email} label={`${u.email} (${u.role})`} />
+                    ))}
+                </datalist>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Enter the email address of the recipient. If an account does not exist yet for this email, one will be created automatically.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={transferLoading}
+                onClick={closeTransferModal}
+                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={transferLoading || !transferEmail.trim()}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 transition-colors shadow-sm shadow-amber-600/20"
+              >
+                {transferLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowRightLeft className="w-4 h-4" />}
+                Transfer Ownership
+              </button>
+            </div>
+          </motion.form>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+
   const sendAnalytics = (flipbookId: string, payload: { durationMs: number; pagesViewed: number; completed: boolean; countView?: boolean; sessionDurationMs?: number; sessionPagesViewed?: number }) => {
     const url = `/api/flipbooks/${flipbookId}/analytics`;
     const body = JSON.stringify(payload);
@@ -2787,6 +3108,9 @@ function AppContent() {
       setTouchStartDist(dist);
       setTouchStartZoom(zoom);
       touchSwipeStartRef.current = null;
+      touchPanStartRef.current = null;
+      isViewerPanningRef.current = false;
+      setIsViewerPanning(false);
       setPinchLock(true);
       blockFlipGestureEvent(e);
     }
@@ -2800,7 +3124,9 @@ function AppContent() {
         pinchStartRef.current = pinchStart;
         const dist = getTouchDistance(e.touches);
         const scale = dist / pinchStart.distance;
-        setZoom(Math.min(Math.max(0.5, pinchStart.zoom * scale), 3));
+        const nextZoom = Math.min(Math.max(0.5, pinchStart.zoom * scale), 3);
+        setZoom(nextZoom);
+        setViewerPan((pan) => clampPanForZoom(pan, nextZoom));
       }
       blockFlipGestureEvent(e);
     }
@@ -2810,6 +3136,7 @@ function AppContent() {
     if (viewerSettings.flipMode === 'scroll') return;
     if (isPinchingRef.current) {
       touchSwipeStartRef.current = null;
+      touchPanStartRef.current = null;
       setTouchStartDist(null);
       if (e.touches.length < 2) {
         pinchStartRef.current = null;
@@ -2835,29 +3162,72 @@ function AppContent() {
   const handleTouchStart = (e: React.TouchEvent) => {
     if (viewerSettings.flipMode === 'scroll' || isPinchingRef.current) return;
     touchSwipeStartRef.current = null;
+    touchPanStartRef.current = null;
     suppressTouchEndRef.current = false;
-    if (e.touches.length === 1 && viewerSettings.flipMode === 'slide' && allowsSwipeNavigation()) {
-      touchSwipeStartRef.current = {
-        x: e.touches[0].pageX,
-        y: e.touches[0].pageY
-      };
+    hasPannedRef.current = false;
+
+    if (e.touches.length === 1) {
+      if (zoom > getViewerDefaultZoom() + 0.001) {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, a, input, select, textarea, audio, video')) return;
+        isViewerPanningRef.current = true;
+        setIsViewerPanning(true);
+        touchPanStartRef.current = {
+          pointerX: e.touches[0].clientX,
+          pointerY: e.touches[0].clientY,
+          panX: viewerPanRef.current.x,
+          panY: viewerPanRef.current.y
+        };
+      } else if (viewerSettings.flipMode === 'slide' && allowsSwipeNavigation()) {
+        touchSwipeStartRef.current = {
+          x: e.touches[0].pageX,
+          y: e.touches[0].pageY
+        };
+      }
     }
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
     if (viewerSettings.flipMode === 'scroll' || isPinchingRef.current) return;
+    if (e.touches.length === 1 && isViewerPanningRef.current && touchPanStartRef.current) {
+      const dx = e.touches[0].clientX - touchPanStartRef.current.pointerX;
+      const dy = e.touches[0].clientY - touchPanStartRef.current.pointerY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        hasPannedRef.current = true;
+      }
+      const targetX = touchPanStartRef.current.panX + dx;
+      const targetY = touchPanStartRef.current.panY + dy;
+      setViewerPan(clampPanForZoom({ x: targetX, y: targetY }, zoom));
+      return;
+    }
     if (e.touches.length === 2 && touchStartDist !== null) {
       const dist = Math.hypot(
         e.touches[0].pageX - e.touches[1].pageX,
         e.touches[0].pageY - e.touches[1].pageY
       );
       const scale = dist / touchStartDist;
-      setZoom(Math.min(Math.max(0.5, touchStartZoom * scale), 3));
+      const nextZoom = Math.min(Math.max(0.5, touchStartZoom * scale), 3);
+      setZoom(nextZoom);
+      setViewerPan((pan) => clampPanForZoom(pan, nextZoom));
     }
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
     if (isPinchingRef.current) return;
+
+    if (touchPanStartRef.current) {
+      touchPanStartRef.current = null;
+      isViewerPanningRef.current = false;
+      setIsViewerPanning(false);
+      if (hasPannedRef.current) {
+        hasPannedRef.current = false;
+        lastTapRef.current = null;
+        touchSwipeStartRef.current = null;
+        suppressTouchEndRef.current = true;
+        return;
+      }
+    }
+
     if (e.changedTouches.length === 1 && viewerSettings.flipMode !== 'scroll') {
       const touch = e.changedTouches[0];
       const now = Date.now();
@@ -2920,6 +3290,7 @@ function AppContent() {
       setCurrentPage(0);
       setPageInput('1');
       setZoom(clamp(Number(nextSettings.defaultZoom) || DEFAULT_VIEWER_ZOOM, 0.5, 3));
+      setViewerPan({ x: 0, y: 0 });
       setPinchLock(false);
       pinchStartRef.current = null;
       touchSwipeStartRef.current = null;
@@ -3696,6 +4067,7 @@ function AppContent() {
           </form>
           </motion.div>
           <ToastViewport />
+          <TransferModal />
           <ConfirmModal />
         </div>
       );
@@ -3754,6 +4126,7 @@ function AppContent() {
           </div>
         </motion.div>
         <ToastViewport />
+        <TransferModal />
         <ConfirmModal />
       </div>
     );
@@ -4006,6 +4379,15 @@ function AppContent() {
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
+                  {isAdminRole(user?.role) && (
+                    <button 
+                      onClick={() => openTransferModal(fb)}
+                      className="p-2 bg-slate-100 hover:bg-amber-100 hover:text-amber-700 rounded-lg text-slate-500 transition-colors"
+                      title="Transfer Flipbook Ownership"
+                    >
+                      <ArrowRightLeft className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
                 </div>
               </motion.div>
@@ -4126,6 +4508,7 @@ function AppContent() {
           )}
           </AnimatePresence>
           <ToastViewport />
+          <TransferModal />
           <ConfirmModal />
         </div>
       );
@@ -4317,21 +4700,42 @@ function AppContent() {
               </div>
             </header>
 
-            <main className="flex-1 overflow-y-auto px-4 py-6 md:px-8 lg:px-14">
+            <main className="flex-1 overflow-y-auto px-4 py-6 md:px-6 lg:px-8 xl:px-10">
               {currentAdminSection === 'dashboard' && (
                 <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6 mb-8">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-5 mb-8">
               {adminStatCards.map((card) => {
                 const Icon = card.icon;
+                const valueStr = card.value.toLocaleString();
                 return (
-                  <div key={card.label} className="bg-white p-6 rounded-lg border border-slate-200 shadow-sm flex items-center gap-5 min-w-0">
-                    <div className={cn("w-10 h-10 rounded-lg flex items-center justify-center shrink-0", card.iconClassName)}>
-                      <Icon className="w-6 h-6" />
+                  <div 
+                    key={card.label} 
+                    className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-sm hover:shadow-md transition-shadow flex flex-col justify-between min-w-0"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-3">
+                      <p 
+                        className="text-xs font-semibold text-slate-500 uppercase tracking-wider truncate"
+                        title={card.label}
+                      >
+                        {card.label}
+                      </p>
+                      <div className={cn("w-9 h-9 rounded-xl flex items-center justify-center shrink-0", card.iconClassName)}>
+                        <Icon className="w-4 h-4 sm:w-5 sm:h-5" />
+                      </div>
                     </div>
                     <div className="min-w-0">
-                      <p className="text-xs text-slate-400 uppercase font-mono tracking-wider leading-5 break-words">{card.label}</p>
-                      <p className="text-3xl sm:text-4xl font-bold text-slate-900 leading-tight tabular-nums break-words">
-                        {card.value.toLocaleString()}
+                      <p 
+                        className={cn(
+                          "font-bold text-slate-900 tracking-tight tabular-nums whitespace-nowrap overflow-hidden text-ellipsis leading-none",
+                          valueStr.length >= 8
+                            ? "text-xl sm:text-2xl"
+                            : valueStr.length >= 6
+                            ? "text-2xl sm:text-[1.65rem]"
+                            : "text-2xl sm:text-3xl"
+                        )}
+                        title={valueStr}
+                      >
+                        {valueStr}
                       </p>
                     </div>
                   </div>
@@ -5019,6 +5423,14 @@ function AppContent() {
                             View
                           </button>
                           <button 
+                            onClick={() => openTransferModal(fb)}
+                            className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1"
+                            title="Transfer flipbook to another user"
+                          >
+                            <ArrowRightLeft className="w-3 h-3" />
+                            Transfer
+                          </button>
+                          <button 
                             onClick={() => handleImpersonate(fb.owner_id)}
                             className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-lg text-[10px] font-bold transition-all"
                           >
@@ -5356,6 +5768,7 @@ function AppContent() {
             </motion.div>
           )}
         </AnimatePresence>
+        <TransferModal />
         <ConfirmModal />
         </div>
       );
@@ -6481,6 +6894,7 @@ function AppContent() {
           )}
         </AnimatePresence>
         <ToastViewport />
+        <TransferModal />
         <ConfirmModal />
         </div>
       );
@@ -6554,7 +6968,7 @@ function AppContent() {
             maxWidth: `${viewerScale * 64}rem`
           }
         : {
-            transform: `scale(${viewerScale})`
+            transform: `translate3d(${viewerPan.x}px, ${viewerPan.y}px, 0px) scale(${viewerScale})`
           };
 
     const renderViewerOverlays = (pageIndex: number) =>
@@ -6603,14 +7017,17 @@ function AppContent() {
           <FittedTextEdit key={edit.id} edit={edit} />
         ));
 
+    const isZoomedIn = zoom > getViewerDefaultZoom() + 0.001;
     const viewerMainClass =
       viewerSettings.flipMode === 'scroll'
         ? cn(
-            'flex-1 basis-0 min-h-0 relative flex justify-center items-start custom-scrollbar overscroll-contain overflow-y-auto overflow-x-hidden',
+            'flex-1 basis-0 min-h-0 relative flex justify-center items-start custom-scrollbar overscroll-contain overflow-y-auto',
+            zoom > 1.05 ? 'overflow-x-auto' : 'overflow-x-hidden',
             hasViewerBackground ? 'px-5 py-6 sm:px-8 md:px-12 md:py-10' : 'px-3 py-4 sm:px-4 md:px-6 md:py-8'
           )
         : cn(
             'flex-1 basis-0 min-h-0 relative flex items-center justify-center custom-scrollbar overscroll-contain overflow-hidden',
+            isZoomedIn ? (isViewerPanning ? 'cursor-grabbing select-none' : 'cursor-grab') : '',
             hasViewerBackground ? 'p-5 sm:p-8 md:p-12' : 'p-1 md:p-8'
           );
 
@@ -6676,6 +7093,15 @@ function AppContent() {
               >
                 <Download className="w-4 h-4" />
               </button>
+              {user && isAdminRole(user.role) && currentFlipbook && (
+                <button
+                  onClick={() => openTransferModal(currentFlipbook)}
+                  className="p-1.5 hover:bg-slate-100 rounded-full text-slate-600 hover:text-amber-600 transition-colors"
+                  title="Transfer flipbook ownership to another email"
+                >
+                  <ArrowRightLeft className="w-4 h-4" />
+                </button>
+              )}
               {showSoundBtn && (
                 <button
                   onClick={() => setViewerSettings({ ...viewerSettings, soundEnabled: !viewerSettings.soundEnabled })}
@@ -6693,9 +7119,18 @@ function AppContent() {
                   >
                     <ZoomOut className="w-4 h-4" />
                   </button>
-                  <span className="text-[11px] font-mono w-10 text-center text-slate-600 font-bold">
+                  <button 
+                    type="button"
+                    onClick={() => {
+                      const defaultZoom = getViewerDefaultZoom();
+                      setZoom(defaultZoom);
+                      setViewerPan({ x: 0, y: 0 });
+                    }}
+                    title="Click to reset zoom"
+                    className="text-[11px] font-mono w-10 text-center text-slate-600 font-bold hover:text-blue-600 transition-colors"
+                  >
                     {Math.round(zoom * 100)}%
-                  </span>
+                  </button>
                   <button 
                     onClick={() => handleZoom(0.1)}
                     className="p-1 hover:text-blue-600 text-slate-500 transition-colors"
@@ -6765,6 +7200,8 @@ function AppContent() {
         <main 
           className={viewerMainClass}
           onDoubleClick={handleViewerDoubleClick}
+          onMouseDown={handleViewerMouseDown}
+          onWheel={handleViewerWheel}
           onTouchStartCapture={handleTouchStartCapture}
           onTouchMoveCapture={handleTouchMoveCapture}
           onTouchEndCapture={handleTouchEndCapture}
@@ -6774,7 +7211,7 @@ function AppContent() {
           onTouchEnd={handleTouchEnd}
           ref={scrollContainerRef}
           style={{
-            touchAction: viewerSettings.flipMode === 'scroll' ? 'pan-y' : 'none',
+            touchAction: viewerSettings.flipMode === 'scroll' ? (zoom > 1.05 ? 'pan-x pan-y' : 'pan-y') : 'none',
             WebkitOverflowScrolling: viewerSettings.flipMode === 'scroll' ? 'touch' : undefined,
             scrollSnapType: viewerSettings.flipMode === 'scroll' ? 'y proximity' : undefined
           }}
@@ -6803,11 +7240,13 @@ function AppContent() {
           )}
 
           <div 
+            ref={viewerContentRef}
             className={cn(
-              "duration-300 ease-out",
+              "w-fit mx-auto",
+              isViewerPanning ? "" : "transition-transform duration-300 ease-out",
               viewerSettings.flipMode === 'scroll'
                 ? "transition-[width,max-width] origin-top"
-                : "transition-transform origin-center"
+                : "origin-center"
             )}
             style={viewerContentStyle}
           >
@@ -7130,6 +7569,7 @@ function AppContent() {
           )}
         </AnimatePresence>
         <ToastViewport />
+        <TransferModal />
         <ConfirmModal />
       </div>
     );
