@@ -927,6 +927,12 @@ function AppContent() {
   const [notifications, setNotifications] = useState<any[]>([]);
   const [notificationCount, setNotificationCount] = useState(0);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [notificationFilter, setNotificationFilter] = useState<'all' | 'unread'>('all');
+  const notificationDropdownRef = useRef<HTMLDivElement>(null);
+  const [editingUserEmail, setEditingUserEmail] = useState<{ id: number; email: string } | null>(null);
+  const [newEmailInput, setNewEmailInput] = useState('');
+  const [savingEmail, setSavingEmail] = useState(false);
+  const scrollPanStartRef = useRef<{ pointerX: number; pointerY: number; scrollLeft: number; scrollTop: number } | null>(null);
   const [adminConfig, setAdminConfig] = useState({
     ssoEnabled: false,
     ssoSwitchLinksEnabled: false,
@@ -1190,12 +1196,17 @@ function AppContent() {
   const creatorUsePortrait = resolvePortraitMode(creatorSettings.viewMode);
   const viewerUsePortrait = resolvePortraitMode(viewerSettings.viewMode);
   const getViewerDefaultZoom = () => clamp(Number(viewerSettings.defaultZoom) || DEFAULT_VIEWER_ZOOM, 0.5, 3);
+  const PAGE_DRAG_ZOOM_THRESHOLD = 1.10;
+  const isPageDragAllowedForZoom = (targetZoom: number) => {
+    const defaultZoom = clamp(Number(viewerSettings.defaultZoom) || DEFAULT_VIEWER_ZOOM, 0.5, 3);
+    const threshold = Math.max(PAGE_DRAG_ZOOM_THRESHOLD, defaultZoom * 1.10);
+    return targetZoom > threshold + 0.001;
+  };
   useEffect(() => {
     viewerPanRef.current = viewerPan;
   }, [viewerPan]);
   const clampPanForZoom = useCallback((pan: { x: number; y: number }, targetZoom: number) => {
-    const defaultZoom = clamp(Number(viewerSettings.defaultZoom) || DEFAULT_VIEWER_ZOOM, 0.5, 3);
-    if (targetZoom <= defaultZoom + 0.001) {
+    if (!isPageDragAllowedForZoom(targetZoom)) {
       return { x: 0, y: 0 };
     }
     const container = scrollContainerRef.current;
@@ -1501,66 +1512,54 @@ function AppContent() {
     }
   };
 
-  const ConfirmModal = () => {
+  const renderConfirmModal = () => {
     if (!confirmState) return null;
     const isDanger = confirmState.tone === 'danger';
     return (
-      <AnimatePresence>
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-[10000]"
-        >
-          <motion.div
-            initial={{ scale: 0.96, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            exit={{ scale: 0.96, opacity: 0 }}
-            className="w-full max-w-sm bg-white/95 backdrop-blur-xl border border-slate-200/70 rounded-2xl p-5 shadow-2xl"
-          >
-            <div className="flex items-start gap-3">
-              <div
-                className={cn(
-                  "h-10 w-10 rounded-xl border flex items-center justify-center",
-                  isDanger ? "bg-rose-50 text-rose-600 border-rose-100" : "bg-sky-50 text-sky-600 border-sky-100"
-                )}
-              >
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div className="flex-1">
-                <h3 className="text-sm font-semibold text-slate-900">
-                  {confirmState.title || "Please confirm"}
-                </h3>
-                <p className="text-xs text-slate-600 mt-1">{confirmState.message}</p>
-              </div>
-              <button
-                onClick={closeConfirm}
-                className="text-slate-400 hover:text-slate-700 transition-colors"
-                aria-label="Close confirmation"
-              >
-                <X className="w-4 h-4" />
-              </button>
+      <div className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-[10000] animate-in fade-in duration-150">
+        <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl p-5 shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="flex items-start gap-3">
+            <div
+              className={cn(
+                "h-10 w-10 rounded-xl border flex items-center justify-center",
+                isDanger ? "bg-rose-50 text-rose-600 border-rose-100" : "bg-sky-50 text-sky-600 border-sky-100"
+              )}
+            >
+              <AlertTriangle className="w-5 h-5" />
             </div>
-            <div className="flex items-center justify-end gap-2 mt-5">
-              <button
-                onClick={closeConfirm}
-                className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-              >
-                {confirmState.cancelText}
-              </button>
-              <button
-                onClick={handleConfirm}
-                className={cn(
-                  "px-3 py-2 text-xs font-semibold rounded-lg text-white",
-                  isDanger ? "bg-rose-600 hover:bg-rose-500" : "bg-slate-900 hover:bg-slate-800"
-                )}
-              >
-                {confirmState.confirmText}
-              </button>
+            <div className="flex-1">
+              <h3 className="text-sm font-semibold text-slate-900">
+                {confirmState.title || "Please confirm"}
+              </h3>
+              <p className="text-xs text-slate-600 mt-1">{confirmState.message}</p>
             </div>
-          </motion.div>
-        </motion.div>
-      </AnimatePresence>
+            <button
+              onClick={closeConfirm}
+              className="text-slate-400 hover:text-slate-700 transition-colors"
+              aria-label="Close confirmation"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex items-center justify-end gap-2 mt-5">
+            <button
+              onClick={closeConfirm}
+              className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+            >
+              {confirmState.cancelText}
+            </button>
+            <button
+              onClick={handleConfirm}
+              className={cn(
+                "px-3 py-2 text-xs font-semibold rounded-lg text-white",
+                isDanger ? "bg-rose-600 hover:bg-rose-500" : "bg-slate-900 hover:bg-slate-800"
+              )}
+            >
+              {confirmState.confirmText}
+            </button>
+          </div>
+        </div>
+      </div>
     );
   };
 
@@ -1928,19 +1927,67 @@ function AppContent() {
     }
   };
 
+  useEffect(() => {
+    if (!showNotifications) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (notificationDropdownRef.current && !notificationDropdownRef.current.contains(e.target as Node)) {
+        setShowNotifications(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+    };
+  }, [showNotifications]);
+
+  const refreshNotifications = async () => {
+    try {
+      let currentApiKey = adminApiKey;
+      if (!currentApiKey) {
+        const keyRes = await fetch('/api/admin/api-key');
+        if (keyRes.ok) {
+          const keyData = await keyRes.json();
+          currentApiKey = keyData.apiKey;
+          setAdminApiKey(currentApiKey);
+        }
+      }
+      const res = await fetch('/api/admin/notifications?limit=50', {
+        headers: currentApiKey ? { 'x-app-api-key': currentApiKey } : {}
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setNotifications(data);
+        setNotificationCount(data.filter((n: any) => !n.read).length);
+      }
+    } catch (err) {
+      console.error('Failed to refresh notifications', err);
+    }
+  };
+
   const markNotificationsRead = async () => {
     try {
+      let currentApiKey = adminApiKey;
+      if (!currentApiKey) {
+        const keyRes = await fetch('/api/admin/api-key');
+        if (keyRes.ok) {
+          const keyData = await keyRes.json();
+          currentApiKey = keyData.apiKey;
+          setAdminApiKey(currentApiKey);
+        }
+      }
+      const unreadIds = notifications.filter((notification) => !notification.read).map((notification) => notification.id);
       const res = await fetch('/api/admin/notifications/read', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-app-api-key': adminApiKey || ''
+          'x-app-api-key': currentApiKey || ''
         },
-        body: JSON.stringify({ ids: notifications.map((notification) => notification.id) })
+        body: JSON.stringify({ ids: unreadIds })
       });
       if (res.ok) {
         setNotifications((items) => items.map((item) => ({ ...item, read: true })));
         setNotificationCount(0);
+        notify('success', 'All notifications marked as read');
       } else {
         notify('error', 'Failed to mark notifications as read');
       }
@@ -2564,7 +2611,7 @@ function AppContent() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (view !== 'viewer') return;
-      if (zoom > getViewerDefaultZoom() + 0.001) {
+      if (isPageDragAllowedForZoom(zoom)) {
         const PAN_STEP = 50;
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
@@ -2582,6 +2629,8 @@ function AppContent() {
         return;
       }
       if (e.key === 'ArrowLeft') {
+        setZoom(getViewerDefaultZoom());
+        setViewerPan({ x: 0, y: 0 });
         if (viewerSettings.flipMode === 'flip') {
           flipBookRef.current?.pageFlip()?.flipPrev();
         } else {
@@ -2589,6 +2638,8 @@ function AppContent() {
         }
       }
       if (e.key === 'ArrowRight') {
+        setZoom(getViewerDefaultZoom());
+        setViewerPan({ x: 0, y: 0 });
         if (viewerSettings.flipMode === 'flip') {
           flipBookRef.current?.pageFlip()?.flipNext();
         } else {
@@ -2616,14 +2667,49 @@ function AppContent() {
     }
   };
 
+  const syncPageFlipSettings = useCallback(() => {
+    if (view !== 'viewer' || viewerSettings.flipMode !== 'flip') return;
+    const book = flipBookRef.current?.pageFlip?.();
+    if (!book) return;
+    const isZoomed = isPageDragAllowedForZoom(zoom);
+    const allowMouseEvents = !isZoomed && !isPinching;
+    const ui = book.getUI?.();
+    const settings = book.getSettings?.();
+    if (ui && settings) {
+      const needsUpdate =
+        settings.useMouseEvents !== allowMouseEvents ||
+        settings.disableFlipByClick !== isZoomed ||
+        settings.showPageCorners !== allowMouseEvents;
+      if (needsUpdate) {
+        settings.useMouseEvents = allowMouseEvents;
+        settings.disableFlipByClick = isZoomed;
+        settings.showPageCorners = allowMouseEvents;
+        settings.swipeDistance = allowMouseEvents ? 30 : 999999;
+        try {
+          ui.touchPoint = null;
+          ui.removeHandlers?.();
+          ui.setHandlers?.();
+        } catch (err) {
+          console.warn('Failed to update pageFlip handlers:', err);
+        }
+      }
+    }
+  }, [view, viewerSettings.flipMode, zoom, isPinching, viewerSettings.defaultZoom]);
+
+  useEffect(() => {
+    syncPageFlipSettings();
+  }, [syncPageFlipSettings]);
+
   const onFlip = (e: any) => {
     playFlipSound();
     setCurrentPage(e.data);
+    setZoom(getViewerDefaultZoom());
     setViewerPan({ x: 0, y: 0 });
     if (view === 'viewer' && analyticsRef.current) {
       analyticsRef.current.pagesViewed.add(e.data);
       analyticsRef.current.lastPage = Math.max(analyticsRef.current.lastPage, e.data);
     }
+    syncPageFlipSettings();
   };
 
   const handleZoom = (delta: number) => {
@@ -2640,21 +2726,19 @@ function AppContent() {
 
   const resetCreatorZoom = () => setCreatorZoom(1);
 
-  const allowsSwipeNavigation = () => zoom <= getViewerDefaultZoom() + 0.001;
+  const allowsSwipeNavigation = () => !isPageDragAllowedForZoom(zoom);
 
   const toggleDoubleTapZoom = () => {
     const defaultZoom = getViewerDefaultZoom();
     setZoom((prev) => {
-      const next = prev > defaultZoom + 0.1 ? defaultZoom : Math.max(DOUBLE_TAP_VIEWER_ZOOM, defaultZoom + 0.4);
+      const next = isPageDragAllowedForZoom(prev) ? defaultZoom : Math.max(DOUBLE_TAP_VIEWER_ZOOM, 1.8);
       setViewerPan((pan) => clampPanForZoom(pan, next));
       return next;
     });
   };
 
   const handleViewerMouseDown = (e: React.MouseEvent) => {
-    if (viewerSettings.flipMode === 'scroll') return;
-    const defaultZoom = getViewerDefaultZoom();
-    if (zoom <= defaultZoom + 0.001) return;
+    if (!isPageDragAllowedForZoom(zoom)) return;
     if (e.button !== 0) return;
 
     const target = e.target as HTMLElement | null;
@@ -2664,6 +2748,17 @@ function AppContent() {
     isViewerPanningRef.current = true;
     setIsViewerPanning(true);
     hasPannedRef.current = false;
+
+    if (viewerSettings.flipMode === 'scroll') {
+      scrollPanStartRef.current = {
+        pointerX: e.clientX,
+        pointerY: e.clientY,
+        scrollLeft: scrollContainerRef.current?.scrollLeft || 0,
+        scrollTop: scrollContainerRef.current?.scrollTop || 0
+      };
+      return;
+    }
+
     panStartRef.current = {
       pointerX: e.clientX,
       pointerY: e.clientY,
@@ -2673,16 +2768,22 @@ function AppContent() {
   };
 
   const handleViewerWheel = (e: React.WheelEvent) => {
-    if (viewerSettings.flipMode === 'scroll') return;
-    const defaultZoom = getViewerDefaultZoom();
-    if (zoom <= defaultZoom + 0.001) return;
-
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       const delta = -e.deltaY * 0.005;
       handleZoom(delta);
       return;
     }
+
+    if (viewerSettings.flipMode === 'scroll') {
+      // In scroll mode, allow native scrolling; when zoomed in and horizontal delta exists, assist horizontal scroll
+      if (isPageDragAllowedForZoom(zoom) && e.deltaX && scrollContainerRef.current) {
+        scrollContainerRef.current.scrollLeft += e.deltaX;
+      }
+      return;
+    }
+
+    if (!isPageDragAllowedForZoom(zoom)) return;
 
     e.preventDefault();
     const targetX = viewerPanRef.current.x - e.deltaX;
@@ -2692,7 +2793,21 @@ function AppContent() {
 
   useEffect(() => {
     const handleWindowMouseMove = (e: MouseEvent) => {
-      if (!isViewerPanningRef.current || !panStartRef.current) return;
+      if (!isViewerPanningRef.current) return;
+
+      if (viewerSettings.flipMode === 'scroll') {
+        if (!scrollPanStartRef.current || !scrollContainerRef.current) return;
+        const dx = e.clientX - scrollPanStartRef.current.pointerX;
+        const dy = e.clientY - scrollPanStartRef.current.pointerY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+          hasPannedRef.current = true;
+        }
+        scrollContainerRef.current.scrollLeft = scrollPanStartRef.current.scrollLeft - dx;
+        scrollContainerRef.current.scrollTop = scrollPanStartRef.current.scrollTop - dy;
+        return;
+      }
+
+      if (!panStartRef.current) return;
       const dx = e.clientX - panStartRef.current.pointerX;
       const dy = e.clientY - panStartRef.current.pointerY;
       if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
@@ -2708,6 +2823,7 @@ function AppContent() {
         isViewerPanningRef.current = false;
         setIsViewerPanning(false);
         panStartRef.current = null;
+        scrollPanStartRef.current = null;
       }
     };
 
@@ -2717,7 +2833,7 @@ function AppContent() {
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
     };
-  }, [zoom, clampPanForZoom]);
+  }, [zoom, clampPanForZoom, viewerSettings.flipMode]);
 
   const setPinchLock = (active: boolean) => {
     isPinchingRef.current = active;
@@ -2740,6 +2856,7 @@ function AppContent() {
     const safeIndex = Number.isFinite(pageIndex) ? pageIndex : 0;
     const clamped = clamp(safeIndex, 0, Math.max(0, viewerPageCount - 1));
     setCurrentPage(clamped);
+    setZoom(getViewerDefaultZoom());
     setViewerPan({ x: 0, y: 0 });
     if (viewerSettings.flipMode === 'flip') {
       const book = flipBookRef.current?.pageFlip?.();
@@ -2758,6 +2875,8 @@ function AppContent() {
 
   const handlePrev = () => {
     if (!currentFlipbook) return;
+    setZoom(getViewerDefaultZoom());
+    setViewerPan({ x: 0, y: 0 });
     if (viewerSettings.flipMode === 'flip') {
       flipBookRef.current?.pageFlip()?.flipPrev();
     } else {
@@ -2767,6 +2886,8 @@ function AppContent() {
 
   const handleNext = () => {
     if (!currentFlipbook) return;
+    setZoom(getViewerDefaultZoom());
+    setViewerPan({ x: 0, y: 0 });
     if (viewerSettings.flipMode === 'flip') {
       flipBookRef.current?.pageFlip()?.flipNext();
     } else {
@@ -2937,99 +3058,91 @@ function AppContent() {
     }
   };
 
-  const TransferModal = () => (
-    <AnimatePresence>
-      {transferTarget && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50 backdrop-blur-sm"
-          onClick={closeTransferModal}
+  const renderTransferModal = () => {
+    if (!transferTarget) return null;
+    return (
+      <div
+        className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50 animate-in fade-in duration-150"
+        onClick={closeTransferModal}
+      >
+        <form
+          onClick={(e) => e.stopPropagation()}
+          onSubmit={handleTransferSubmit}
+          className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-200 animate-in zoom-in-95 duration-150"
         >
-          <motion.form
-            initial={{ scale: 0.95, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            exit={{ scale: 0.95, opacity: 0 }}
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleTransferSubmit}
-            className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-200"
-          >
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
-                  <ArrowRightLeft className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">Transfer Flipbook</h3>
-                  <p className="text-xs text-slate-500 truncate max-w-[220px]">{transferTarget.name}</p>
-                </div>
+          <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                <ArrowRightLeft className="w-5 h-5" />
               </div>
-              <button
-                type="button"
-                onClick={closeTransferModal}
-                className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-4 my-5">
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-                <span className="text-slate-400 block text-[10px] uppercase font-mono tracking-wider mb-0.5">Current Owner</span>
-                <span className="font-semibold text-slate-700 break-all">{transferTarget.owner_email || user?.email}</span>
-              </div>
-
               <div>
-                <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-widest mb-1.5">
-                  New Owner Email Address
-                </label>
-                <input
-                  type="email"
-                  required
-                  value={transferEmail}
-                  onChange={(e) => setTransferEmail(e.target.value)}
-                  placeholder="recipient@example.com"
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
-                  list="transfer-user-emails"
-                  autoFocus
-                />
-                <datalist id="transfer-user-emails">
-                  {adminUsers
-                    .filter((u) => u.email && u.email.toLowerCase() !== (transferTarget.owner_email || user?.email || '').toLowerCase())
-                    .map((u) => (
-                      <option key={u.id} value={u.email} label={`${u.email} (${u.role})`} />
-                    ))}
-                </datalist>
-                <p className="text-[11px] text-slate-400 mt-1.5">
-                  Enter the email address of the recipient. If an account does not exist yet for this email, one will be created automatically.
-                </p>
+                <h3 className="text-base font-bold text-slate-900">Transfer Flipbook</h3>
+                <p className="text-xs text-slate-500 truncate max-w-[220px]">{transferTarget.name}</p>
               </div>
             </div>
+            <button
+              type="button"
+              onClick={closeTransferModal}
+              className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
 
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={transferLoading}
-                onClick={closeTransferModal}
-                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={transferLoading || !transferEmail.trim()}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 transition-colors shadow-sm shadow-amber-600/20"
-              >
-                {transferLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowRightLeft className="w-4 h-4" />}
-                Transfer Ownership
-              </button>
+          <div className="space-y-4 my-5">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs">
+              <span className="text-slate-400 block text-[10px] uppercase font-mono tracking-wider mb-0.5">Current Owner</span>
+              <span className="font-semibold text-slate-700 break-all">{transferTarget.owner_email || user?.email}</span>
             </div>
-          </motion.form>
-        </motion.div>
-      )}
-    </AnimatePresence>
-  );
+
+            <div>
+              <label className="block text-[10px] font-mono text-slate-400 uppercase tracking-widest mb-1.5">
+                New Owner Email Address
+              </label>
+              <input
+                type="email"
+                required
+                value={transferEmail}
+                onChange={(e) => setTransferEmail(e.target.value)}
+                placeholder="recipient@example.com"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                list="transfer-user-emails"
+              />
+              <datalist id="transfer-user-emails">
+                {adminUsers
+                  .filter((u) => u.email && u.email.toLowerCase() !== (transferTarget.owner_email || user?.email || '').toLowerCase())
+                  .map((u) => (
+                    <option key={u.id} value={u.email} label={`${u.email} (${u.role})`} />
+                  ))}
+              </datalist>
+              <p className="text-[11px] text-slate-400 mt-1.5">
+                Enter the email address of the recipient. If an account does not exist yet for this email, one will be created automatically.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+            <button
+              type="button"
+              disabled={transferLoading}
+              onClick={closeTransferModal}
+              className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={transferLoading || !transferEmail.trim()}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 transition-colors shadow-sm shadow-amber-600/20"
+            >
+              {transferLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowRightLeft className="w-4 h-4" />}
+              Transfer Ownership
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  };
 
   const sendAnalytics = (flipbookId: string, payload: { durationMs: number; pagesViewed: number; completed: boolean; countView?: boolean; sessionDurationMs?: number; sessionPagesViewed?: number }) => {
     const url = `/api/flipbooks/${flipbookId}/analytics`;
@@ -3097,7 +3210,6 @@ function AppContent() {
   };
 
   const handleTouchStartCapture = (e: React.TouchEvent) => {
-    if (viewerSettings.flipMode === 'scroll') return;
     if (e.touches.length >= 2) {
       if (pinchReleaseTimerRef.current !== null) {
         window.clearTimeout(pinchReleaseTimerRef.current);
@@ -3113,11 +3225,17 @@ function AppContent() {
       setIsViewerPanning(false);
       setPinchLock(true);
       blockFlipGestureEvent(e);
+      return;
+    }
+
+    if (isPageDragAllowedForZoom(zoom)) {
+      syncPageFlipSettings();
+      const ui = flipBookRef.current?.pageFlip?.()?.getUI?.();
+      if (ui) ui.touchPoint = null;
     }
   };
 
   const handleTouchMoveCapture = (e: React.TouchEvent) => {
-    if (viewerSettings.flipMode === 'scroll') return;
     if (isPinchingRef.current || e.touches.length >= 2) {
       if (e.touches.length >= 2) {
         const pinchStart = pinchStartRef.current || { distance: getTouchDistance(e.touches), zoom };
@@ -3126,14 +3244,21 @@ function AppContent() {
         const scale = dist / pinchStart.distance;
         const nextZoom = Math.min(Math.max(0.5, pinchStart.zoom * scale), 3);
         setZoom(nextZoom);
-        setViewerPan((pan) => clampPanForZoom(pan, nextZoom));
+        if (viewerSettings.flipMode !== 'scroll') {
+          setViewerPan((pan) => clampPanForZoom(pan, nextZoom));
+        }
       }
       blockFlipGestureEvent(e);
+      return;
+    }
+
+    if (isPageDragAllowedForZoom(zoom) && isViewerPanningRef.current) {
+      const ui = flipBookRef.current?.pageFlip?.()?.getUI?.();
+      if (ui) ui.touchPoint = null;
     }
   };
 
   const handleTouchEndCapture = (e: React.TouchEvent) => {
-    if (viewerSettings.flipMode === 'scroll') return;
     if (isPinchingRef.current) {
       touchSwipeStartRef.current = null;
       touchPanStartRef.current = null;
@@ -3149,11 +3274,16 @@ function AppContent() {
         }, 180);
       }
       blockFlipGestureEvent(e);
+      return;
+    }
+
+    if (isPageDragAllowedForZoom(zoom)) {
+      const ui = flipBookRef.current?.pageFlip?.()?.getUI?.();
+      if (ui) ui.touchPoint = null;
     }
   };
 
   const handleViewerDoubleClick = (e: React.MouseEvent) => {
-    if (viewerSettings.flipMode === 'scroll') return;
     e.preventDefault();
     e.stopPropagation();
     toggleDoubleTapZoom();
@@ -3167,7 +3297,7 @@ function AppContent() {
     hasPannedRef.current = false;
 
     if (e.touches.length === 1) {
-      if (zoom > getViewerDefaultZoom() + 0.001) {
+      if (isPageDragAllowedForZoom(zoom)) {
         const target = e.target as HTMLElement | null;
         if (target?.closest('button, a, input, select, textarea, audio, video')) return;
         isViewerPanningRef.current = true;
@@ -3178,6 +3308,8 @@ function AppContent() {
           panX: viewerPanRef.current.x,
           panY: viewerPanRef.current.y
         };
+        const ui = flipBookRef.current?.pageFlip?.()?.getUI?.();
+        if (ui) ui.touchPoint = null;
       } else if (viewerSettings.flipMode === 'slide' && allowsSwipeNavigation()) {
         touchSwipeStartRef.current = {
           x: e.touches[0].pageX,
@@ -3198,6 +3330,9 @@ function AppContent() {
       const targetX = touchPanStartRef.current.panX + dx;
       const targetY = touchPanStartRef.current.panY + dy;
       setViewerPan(clampPanForZoom({ x: targetX, y: targetY }, zoom));
+      if (e.cancelable) {
+        e.preventDefault();
+      }
       return;
     }
     if (e.touches.length === 2 && touchStartDist !== null) {
@@ -3219,6 +3354,8 @@ function AppContent() {
       touchPanStartRef.current = null;
       isViewerPanningRef.current = false;
       setIsViewerPanning(false);
+      const ui = flipBookRef.current?.pageFlip?.()?.getUI?.();
+      if (ui) ui.touchPoint = null;
       if (hasPannedRef.current) {
         hasPannedRef.current = false;
         lastTapRef.current = null;
@@ -4067,8 +4204,8 @@ function AppContent() {
           </form>
           </motion.div>
           <ToastViewport />
-          <TransferModal />
-          <ConfirmModal />
+          {renderTransferModal()}
+          {renderConfirmModal()}
         </div>
       );
     }
@@ -4126,8 +4263,8 @@ function AppContent() {
           </div>
         </motion.div>
         <ToastViewport />
-        <TransferModal />
-        <ConfirmModal />
+        {renderTransferModal()}
+        {renderConfirmModal()}
       </div>
     );
   }
@@ -4508,8 +4645,8 @@ function AppContent() {
           )}
           </AnimatePresence>
           <ToastViewport />
-          <TransferModal />
-          <ConfirmModal />
+          {renderTransferModal()}
+          {renderConfirmModal()}
         </div>
       );
     }
@@ -4677,18 +4814,129 @@ function AppContent() {
                     <Database className="h-4 w-4" />
                     Clear cache
                   </button>
-                  <button
-                    onClick={() => setShowNotifications(!showNotifications)}
-                    className="relative rounded-lg bg-white p-2 text-slate-500 shadow-sm hover:text-slate-900"
-                    title="Notifications"
-                  >
-                    <Bell className="h-4 w-4" />
-                    {notificationCount > 0 && (
-                      <span className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-[10px] font-bold text-white">
-                        {notificationCount > 99 ? '99+' : notificationCount}
-                      </span>
-                    )}
-                  </button>
+                  <div className="relative" ref={notificationDropdownRef}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowNotifications((prev) => !prev);
+                        if (!showNotifications) {
+                          refreshNotifications();
+                        }
+                      }}
+                      className={cn(
+                        "relative rounded-lg p-2 shadow-sm transition-colors",
+                        showNotifications ? "bg-blue-50 text-blue-600" : "bg-white text-slate-500 hover:text-slate-900"
+                      )}
+                      title="Notifications"
+                    >
+                      <Bell className="h-4 w-4" />
+                      {notificationCount > 0 && (
+                        <span className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-[10px] font-bold text-white shadow-sm">
+                          {notificationCount > 99 ? '99+' : notificationCount}
+                        </span>
+                      )}
+                    </button>
+
+                    <AnimatePresence>
+                      {showNotifications && (
+                        <motion.div
+                          initial={{ opacity: 0, y: 8, scale: 0.98 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0, y: 8, scale: 0.98 }}
+                          transition={{ duration: 0.15 }}
+                          className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl bg-white shadow-2xl border border-slate-200 z-50 overflow-hidden flex flex-col max-h-[32rem]"
+                        >
+                          <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/70">
+                            <div className="flex items-center gap-2">
+                              <h3 className="text-sm font-bold text-slate-900">Notifications</h3>
+                              {notificationCount > 0 && (
+                                <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 text-[11px] font-bold">
+                                  {notificationCount} new
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {notifications.some((n) => !n.read) && (
+                                <button
+                                  type="button"
+                                  onClick={markNotificationsRead}
+                                  className="text-xs text-blue-600 hover:text-blue-800 font-semibold"
+                                >
+                                  Mark all read
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setShowNotifications(false)}
+                                className="p-1 hover:bg-slate-200/60 rounded-md text-slate-400 hover:text-slate-600"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="overflow-y-auto divide-y divide-slate-100 flex-1 max-h-80">
+                            {notifications.length === 0 ? (
+                              <div className="p-8 text-center text-slate-500">
+                                <Bell className="w-8 h-8 mx-auto mb-2 text-slate-300" />
+                                <p className="text-sm font-medium">No notifications yet</p>
+                                <p className="text-xs text-slate-400 mt-0.5">Admin notifications will appear here</p>
+                              </div>
+                            ) : (
+                              notifications.slice(0, 30).map((notification) => (
+                                <div
+                                  key={notification.id}
+                                  className={cn(
+                                    "p-3.5 transition-colors flex items-start gap-3",
+                                    notification.read ? "bg-white hover:bg-slate-50" : "bg-blue-50/40 hover:bg-blue-50/70"
+                                  )}
+                                >
+                                  <div className="mt-0.5 shrink-0">
+                                    {notification.type === 'warning' && <AlertTriangle className="w-4 h-4 text-amber-500" />}
+                                    {notification.type === 'info' && <Info className="w-4 h-4 text-blue-500" />}
+                                    {notification.type === 'error' && <X className="w-4 h-4 text-red-500" />}
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <div className="flex items-center justify-between gap-1 mb-0.5">
+                                      <h4 className="text-xs font-bold text-slate-900 truncate">{notification.title}</h4>
+                                      {!notification.read && (
+                                        <span className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
+                                      )}
+                                    </div>
+                                    <p className="text-xs text-slate-600 line-clamp-2 leading-relaxed">{notification.message}</p>
+                                    <p className="text-[10px] text-slate-400 mt-1 font-mono">
+                                      {new Date(notification.timestamp).toLocaleString()}
+                                    </p>
+                                  </div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+
+                          <div className="p-2.5 border-t border-slate-100 bg-slate-50/50 flex items-center justify-between">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowNotifications(false);
+                                setAdminSection('notifications');
+                              }}
+                              className="text-xs font-semibold text-slate-600 hover:text-blue-600 px-2 py-1"
+                            >
+                              Open Notifications page &rarr;
+                            </button>
+                            <button
+                              type="button"
+                              onClick={refreshNotifications}
+                              className="p-1 hover:bg-slate-200/50 rounded text-slate-500 text-xs flex items-center gap-1"
+                              title="Refresh notifications"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
                   <button
                     onClick={() => { setUser(null); setView('auth'); }}
                     className="rounded-lg bg-white p-2 text-slate-500 shadow-sm hover:text-red-500"
@@ -5047,68 +5295,110 @@ function AppContent() {
               </div>
             )}
 
-            {/* Notifications Panel */}
-            <AnimatePresence>
-              {(showNotifications || currentAdminSection === 'notifications') && (
-                <motion.div 
-                  initial={{ opacity: 0, y: -10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -10 }}
-                  className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden mb-8"
-                >
-                  <div className="p-6 border-b border-slate-100 flex justify-between items-center">
-                    <h3 className="text-lg font-bold text-slate-900">Notifications</h3>
-                    <div className="flex items-center gap-2">
-                      {notifications.some((notification) => !notification.read) && (
-                        <button
-                          type="button"
-                          onClick={markNotificationsRead}
-                          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50"
-                        >
-                          Mark read
-                        </button>
-                      )}
-                      <button 
-                        onClick={() => setShowNotifications(false)}
-                        className="p-2 hover:bg-slate-100 rounded-lg text-slate-400"
+            {/* Notifications Section View */}
+            {currentAdminSection === 'notifications' && (
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden mb-8">
+                <div className="p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">Notifications</h2>
+                    <p className="text-xs text-slate-500 mt-0.5">System alerts, user creations, transfers, and sync updates.</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50 text-xs font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => setNotificationFilter('all')}
+                        className={cn(
+                          "px-3 py-1.5 rounded-md transition-colors",
+                          notificationFilter === 'all' ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-900"
+                        )}
                       >
-                        <X className="w-4 h-4" />
+                        All ({notifications.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNotificationFilter('unread')}
+                        className={cn(
+                          "px-3 py-1.5 rounded-md transition-colors",
+                          notificationFilter === 'unread' ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-900"
+                        )}
+                      >
+                        Unread ({notifications.filter((n) => !n.read).length})
                       </button>
                     </div>
+                    {notifications.some((notification) => !notification.read) && (
+                      <button
+                        type="button"
+                        onClick={markNotificationsRead}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-sm transition-colors"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={refreshNotifications}
+                      className="p-2 hover:bg-slate-50 rounded-lg text-slate-500 border border-slate-200 transition-colors"
+                      title="Refresh"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
                   </div>
-                  <div className="max-h-96 overflow-y-auto">
-                    {notifications.length === 0 ? (
-                      <div className="p-6 text-center text-slate-500">
-                        <Bell className="w-8 h-8 mx-auto mb-2 opacity-50" />
-                        <p>No new notifications</p>
-                      </div>
-                    ) : (
-                      notifications.map((notification) => (
-                        <div key={notification.id} className="p-4 border-b border-slate-100 hover:bg-slate-50 transition-colors">
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex-1">
-                              <div className="flex items-center gap-2 mb-1">
-                                {notification.type === 'warning' && <AlertTriangle className="w-4 h-4 text-amber-500" />}
-                                {notification.type === 'info' && <Info className="w-4 h-4 text-blue-500" />}
-                                {notification.type === 'error' && <X className="w-4 h-4 text-red-500" />}
-                                <h4 className="font-semibold text-slate-900">{notification.title}</h4>
-                              </div>
-                              <p className="text-sm text-slate-600 mb-1">{notification.message}</p>
-                              <p className="text-xs text-slate-400">
-                                {new Date(notification.timestamp).toLocaleString()}
-                              </p>
+                </div>
+
+                <div className="divide-y divide-slate-100">
+                  {notifications.filter((n) => notificationFilter === 'all' || !n.read).length === 0 ? (
+                    <div className="p-12 text-center text-slate-500">
+                      <Bell className="w-10 h-10 mx-auto mb-3 text-slate-300" />
+                      <p className="text-base font-semibold text-slate-700">No {notificationFilter === 'unread' ? 'unread ' : ''}notifications</p>
+                      <p className="text-xs text-slate-400 mt-1">You're completely caught up!</p>
+                    </div>
+                  ) : (
+                    notifications
+                      .filter((n) => notificationFilter === 'all' || !n.read)
+                      .map((notification) => (
+                        <div
+                          key={notification.id}
+                          className={cn(
+                            "p-5 transition-colors flex items-start justify-between gap-4",
+                            notification.read ? "hover:bg-slate-50/70" : "bg-blue-50/30 hover:bg-blue-50/60"
+                          )}
+                        >
+                          <div className="flex items-start gap-3.5 flex-1 min-w-0">
+                            <div className="mt-1 shrink-0">
+                              {notification.type === 'warning' && <AlertTriangle className="w-5 h-5 text-amber-500" />}
+                              {notification.type === 'info' && <Info className="w-5 h-5 text-blue-500" />}
+                              {notification.type === 'error' && <X className="w-5 h-5 text-red-500" />}
                             </div>
-                            {!notification.read && (
-                              <div className="w-2 h-2 bg-blue-500 rounded-full flex-shrink-0 mt-2"></div>
-                            )}
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-2 mb-1">
+                                <h4 className="text-sm font-bold text-slate-900">{notification.title}</h4>
+                                {!notification.read && (
+                                  <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 text-[10px] font-bold">
+                                    New
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-sm text-slate-600 mb-2 leading-relaxed">{notification.message}</p>
+                              <div className="flex items-center gap-3 text-xs text-slate-400 font-mono">
+                                <span>{new Date(notification.timestamp).toLocaleString()}</span>
+                                {notification.entityType && (
+                                  <span className="capitalize px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                                    {notification.entityType} #{notification.entityId}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
+                          {!notification.read && (
+                            <div className="w-2.5 h-2.5 bg-blue-600 rounded-full shrink-0 mt-2" />
+                          )}
                         </div>
                       ))
-                    )}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+                  )}
+                </div>
+              </div>
+            )}
 
             {(currentAdminSection === 'settings' || currentAdminSection === 'integrations') && (
             <div className="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden mb-6">
@@ -5575,10 +5865,37 @@ function AppContent() {
                       <tr key={u.id} className={cn("hover:bg-slate-50/50 transition-colors", isSuspended && "bg-rose-50/30")}>
                         <td className="px-6 py-4">
                           <div className="flex items-center gap-3">
-                            <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600">
+                            <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 shrink-0">
                               <UserCircle className="w-4 h-4" />
                             </div>
-                            <span className="text-sm font-medium text-slate-900">{u.email}</span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-sm font-medium text-slate-900 truncate" title={u.email}>{u.email}</span>
+                                {isAdminRole(user?.role) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingUserEmail({ id: u.id, email: u.email });
+                                      setNewEmailInput(u.email);
+                                    }}
+                                    className="p-1 hover:bg-slate-100 rounded text-slate-400 hover:text-blue-600 transition-colors"
+                                    title="Edit user email / sync with Seamless QR Code"
+                                  >
+                                    <Mail className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 mt-0.5">
+                                {u.external_user_id && (
+                                  <span className="text-[10px] text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded font-mono">
+                                    SMQR #{u.external_user_id}
+                                  </span>
+                                )}
+                                {u.name && (
+                                  <span className="text-[11px] text-slate-500 truncate">{u.name}</span>
+                                )}
+                              </div>
+                            </div>
                           </div>
                         </td>
                         <td className="px-6 py-4">
@@ -5670,6 +5987,122 @@ function AppContent() {
               </div>
             </div>
             )}
+
+            {/* Edit User Email Modal */}
+            {editingUserEmail && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm">
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden">
+                  <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+                        <Mail className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">Update User Email</h3>
+                        <p className="text-xs text-slate-500">Synchronize or modify account email</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingUserEmail(null)}
+                      className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!newEmailInput.trim() || !newEmailInput.includes('@')) {
+                        notify('error', 'Please enter a valid email address');
+                        return;
+                      }
+                      setSavingEmail(true);
+                      try {
+                        let key = adminApiKey;
+                        if (!key) {
+                          const keyRes = await fetch('/api/admin/api-key');
+                          if (keyRes.ok) {
+                            const kd = await keyRes.json();
+                            key = kd.apiKey;
+                            setAdminApiKey(key);
+                          }
+                        }
+                        const res = await fetch(`/api/admin/users/${editingUserEmail.id}/email`, {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            'x-app-api-key': key || ''
+                          },
+                          body: JSON.stringify({
+                            email: newEmailInput.trim(),
+                            actorUserId: user?.id
+                          })
+                        });
+                        const data = await res.json();
+                        if (res.ok) {
+                          notify('success', `Email updated to ${data.email}`);
+                          setAdminUsers((list) =>
+                            list.map((u) => (u.id === editingUserEmail.id ? { ...u, email: data.email } : u))
+                          );
+                          setEditingUserEmail(null);
+                        } else {
+                          notify('error', data.error || 'Failed to update email');
+                        }
+                      } catch (err: any) {
+                        notify('error', err?.message || 'Error updating email');
+                      } finally {
+                        setSavingEmail(false);
+                      }
+                    }}
+                    className="p-5 space-y-4"
+                  >
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Current Email</label>
+                      <div className="px-3 py-2 text-sm bg-slate-100 rounded-lg text-slate-600 font-mono truncate">
+                        {editingUserEmail.email}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">New Email Address</label>
+                      <input
+                        type="email"
+                        required
+                        value={newEmailInput}
+                        onChange={(e) => setNewEmailInput(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        placeholder="e.g. user@app.seamlessqrcode.com"
+                        autoFocus
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Updates flipbook ownership, dashboard access, and syncs with Seamless QR Code.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingUserEmail(null)}
+                        className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingEmail || newEmailInput.trim() === editingUserEmail.email}
+                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1.5"
+                      >
+                        {savingEmail ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                        Save Email
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
             {currentAdminSection === 'resources' && (
               <div className="grid gap-6 lg:grid-cols-2">
                 <div className="rounded-lg border border-slate-200 bg-white p-6 shadow-sm">
@@ -5768,8 +6201,8 @@ function AppContent() {
             </motion.div>
           )}
         </AnimatePresence>
-        <TransferModal />
-        <ConfirmModal />
+        {renderTransferModal()}
+        {renderConfirmModal()}
         </div>
       );
     }
@@ -6894,8 +7327,8 @@ function AppContent() {
           )}
         </AnimatePresence>
         <ToastViewport />
-        <TransferModal />
-        <ConfirmModal />
+        {renderTransferModal()}
+        {renderConfirmModal()}
         </div>
       );
     }
@@ -6918,7 +7351,8 @@ function AppContent() {
     const showNavigation = showControls && viewerSettings.showNavigation;
     const showLiveViewersBadge = showToolbar && viewerSettings.showLiveViewers;
     const showPageSlider = showNavigation && viewerSettings.showPageSlider;
-    const showSideArrows = showNavigation && viewerSettings.showSideArrows;
+    const isZoomedPastDefault = isPageDragAllowedForZoom(zoom);
+    const showSideArrows = showNavigation && (viewerSettings.showSideArrows || isZoomedPastDefault);
     const showMobileBottomNav = showNavigation && viewerSettings.showMobileBottomNav;
     const showModeSelect = showToolbar && viewerSettings.showModeSelect;
     const showSearchBtn = showToolbar && viewerSettings.showSearch;
@@ -6930,7 +7364,7 @@ function AppContent() {
     const toolbarPosition = viewerSettings.toolbarPosition || 'top';
     const toolbarIsBottom = toolbarPosition === 'bottom';
     const hasViewerBackground = Boolean(viewerSettings.backgroundImage);
-    const swipeNavigationEnabled = zoom <= getViewerDefaultZoom() + 0.001 && !isPinching;
+    const swipeNavigationEnabled = !isZoomedPastDefault && !isPinching;
     const viewerOverlays: OverlayItem[] = currentFlipbook?.overlays || [];
     const viewerTextEdits: MenuTextEdit[] = (currentFlipbook?.textEdits || []).map((edit: any, index: number) =>
       normalizeTextEdit({ ...edit, id: edit?.id || `viewer-text-edit-${index}` })
@@ -6961,11 +7395,14 @@ function AppContent() {
           backgroundColor: '#0f172a'
         }
       : undefined;
+    const isScrollMode = viewerSettings.flipMode === 'scroll';
+    const baseScrollMaxRem = hasViewerBackground ? 48 : 56;
+    const scrollMaxRem = baseScrollMaxRem * viewerScale;
     const viewerContentStyle =
-      viewerSettings.flipMode === 'scroll'
+      isScrollMode
         ? {
             width: `${Math.round(viewerScale * 100)}%`,
-            maxWidth: `${viewerScale * 64}rem`
+            maxWidth: `${scrollMaxRem.toFixed(1)}rem`
           }
         : {
             transform: `translate3d(${viewerPan.x}px, ${viewerPan.y}px, 0px) scale(${viewerScale})`
@@ -7017,12 +7454,12 @@ function AppContent() {
           <FittedTextEdit key={edit.id} edit={edit} />
         ));
 
-    const isZoomedIn = zoom > getViewerDefaultZoom() + 0.001;
+    const isZoomedIn = isPageDragAllowedForZoom(zoom);
     const viewerMainClass =
       viewerSettings.flipMode === 'scroll'
         ? cn(
             'flex-1 basis-0 min-h-0 relative flex justify-center items-start custom-scrollbar overscroll-contain overflow-y-auto',
-            zoom > 1.05 ? 'overflow-x-auto' : 'overflow-x-hidden',
+            isZoomedIn ? (isViewerPanning ? 'cursor-grabbing select-none overflow-x-auto' : 'cursor-grab overflow-x-auto') : 'overflow-x-hidden',
             hasViewerBackground ? 'px-5 py-6 sm:px-8 md:px-12 md:py-10' : 'px-3 py-4 sm:px-4 md:px-6 md:py-8'
           )
         : cn(
@@ -7211,7 +7648,7 @@ function AppContent() {
           onTouchEnd={handleTouchEnd}
           ref={scrollContainerRef}
           style={{
-            touchAction: viewerSettings.flipMode === 'scroll' ? (zoom > 1.05 ? 'pan-x pan-y' : 'pan-y') : 'none',
+            touchAction: viewerSettings.flipMode === 'scroll' ? (isPageDragAllowedForZoom(zoom) ? 'pan-x pan-y' : 'pan-y') : 'none',
             WebkitOverflowScrolling: viewerSettings.flipMode === 'scroll' ? 'touch' : undefined,
             scrollSnapType: viewerSettings.flipMode === 'scroll' ? 'y proximity' : undefined
           }}
@@ -7223,7 +7660,7 @@ function AppContent() {
               <div className="absolute inset-y-0 left-2 md:left-4 flex items-center z-20 pointer-events-none">
                 <button 
                   onClick={handlePrev}
-                  className="pointer-events-auto w-10 h-10 md:w-12 md:h-12 rounded-full bg-white/80 backdrop-blur-sm shadow-xl border border-slate-200 flex items-center justify-center text-slate-600 hover:text-blue-600 hover:scale-110 transition-all active:scale-95 touch-manipulation"
+                  className="pointer-events-auto w-10 h-10 md:w-12 md:h-12 rounded-full bg-white/95 shadow-xl border border-slate-200 flex items-center justify-center text-slate-600 hover:text-blue-600 hover:scale-110 transition-all active:scale-95 touch-manipulation"
                 >
                   <ChevronLeft className="w-6 h-6" />
                 </button>
@@ -7231,7 +7668,7 @@ function AppContent() {
               <div className="absolute inset-y-0 right-2 md:right-4 flex items-center z-20 pointer-events-none">
                 <button 
                   onClick={handleNext}
-                  className="pointer-events-auto w-10 h-10 md:w-12 md:h-12 rounded-full bg-white/80 backdrop-blur-sm shadow-xl border border-slate-200 flex items-center justify-center text-slate-600 hover:text-blue-600 hover:scale-110 transition-all active:scale-95 touch-manipulation"
+                  className="pointer-events-auto w-10 h-10 md:w-12 md:h-12 rounded-full bg-white/95 shadow-xl border border-slate-200 flex items-center justify-center text-slate-600 hover:text-blue-600 hover:scale-110 transition-all active:scale-95 touch-manipulation"
                 >
                   <ChevronRight className="w-6 h-6" />
                 </button>
@@ -7263,6 +7700,7 @@ function AppContent() {
                   maxHeight={viewerFitDimensions.pageHeight}
                   showCover={true}
                   onFlip={onFlip}
+                  onInit={syncPageFlipSettings}
                   className="flip-book mx-auto shadow-2xl rounded-lg"
                   ref={flipBookRef}
                   usePortrait={viewerUsePortrait}
@@ -7271,9 +7709,10 @@ function AppContent() {
                   drawShadow={true}
                   flippingTime={viewerSettings.flippingTime}
                   useMouseEvents={swipeNavigationEnabled}
-                  swipeDistance={swipeNavigationEnabled ? 30 : 9999}
+                  swipeDistance={swipeNavigationEnabled ? 30 : 999999}
                   disableFlipByClick={!swipeNavigationEnabled}
-                  clickEventForward={true}
+                  showPageCorners={swipeNavigationEnabled}
+                  clickEventForward={swipeNavigationEnabled}
                 >
                   {currentFlipbook?.pages.map((page: any, index: number) => (
                     <Page key={index} number={index + 1}>
@@ -7376,7 +7815,7 @@ function AppContent() {
             )}
 
             {viewerSettings.flipMode === 'scroll' && (
-              <div className={cn("w-full mx-auto space-y-4 sm:space-y-6 md:space-y-8", hasViewerBackground ? "max-w-[88vw] md:max-w-3xl" : "max-w-4xl")}>
+              <div className="w-full mx-auto space-y-4 sm:space-y-6 md:space-y-8">
                 {currentFlipbook?.pages.map((page: any, index: number) => (
                   <div
                     key={index}
@@ -7569,8 +8008,8 @@ function AppContent() {
           )}
         </AnimatePresence>
         <ToastViewport />
-        <TransferModal />
-        <ConfirmModal />
+        {renderTransferModal()}
+        {renderConfirmModal()}
       </div>
     );
   }

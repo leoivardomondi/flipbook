@@ -1087,6 +1087,18 @@ async function initDatabase(connection) {
         // Column already exists or other error we can ignore during init
     }
     try {
+        await connection.execute("ALTER TABLE users ADD COLUMN external_user_id VARCHAR(255) NULL");
+    }
+    catch (e) {
+        // Column already exists or other error we can ignore during init
+    }
+    try {
+        await connection.execute("CREATE INDEX idx_users_external_user_id ON users (external_user_id)");
+    }
+    catch (e) {
+        // Index already exists
+    }
+    try {
         await connection.execute("ALTER TABLE users ADD COLUMN auth_source VARCHAR(50) NULL");
     }
     catch (e) {
@@ -1463,11 +1475,13 @@ async function startServer() {
                 });
             }
             // Extract user data from form data
-            const email = req.body?.email;
+            const rawEmail = req.body?.email;
             const name = req.body?.name || "";
             const redirect = req.body?.redirect || "/dashboard";
+            const externalUserId = normalizeOptionalString(req.body?.user_id ?? req.body?.userId ?? req.body?.id ?? req.body?.external_id ?? req.body?.external_user_id);
+            const oldEmail = normalizeOptionalString(req.body?.old_email ?? req.body?.oldEmail)?.toLowerCase().trim();
             const { planId, planName, flipbooksLimit, maxFlipbooks, editPdfDirectly, entitlementsJson } = extractSsoPlan(req.body);
-            if (!email || typeof email !== "string") {
+            if (!rawEmail || typeof rawEmail !== "string") {
                 pushSsoAudit({
                     ts: Date.now(),
                     status: "missing_email",
@@ -1478,20 +1492,42 @@ async function startServer() {
                     errors: [{ title: "Email is required" }]
                 });
             }
-            // Check if user exists, if not create
-            const [rows] = await db.execute("SELECT id, email, name, role, auth_source, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, suspended_at FROM users WHERE email = ?", [email]);
-            let user = rows[0];
+            const email = rawEmail.toLowerCase().trim();
+            // Check if user exists:
+            // 1. First by external_user_id (allows email changes in app.seamlessqrcode.com to automatically update)
+            // 2. Next by old_email (if provided during email migration)
+            // 3. Finally by current email
+            let user = null;
+            if (externalUserId) {
+                const [rows] = await db.execute("SELECT id, email, name, role, auth_source, external_user_id, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, suspended_at FROM users WHERE external_user_id = ?", [externalUserId]);
+                if (rows && rows.length > 0) {
+                    user = rows[0];
+                }
+            }
+            if (!user && oldEmail) {
+                const [rows] = await db.execute("SELECT id, email, name, role, auth_source, external_user_id, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, suspended_at FROM users WHERE LOWER(TRIM(email)) = ?", [oldEmail]);
+                if (rows && rows.length > 0) {
+                    user = rows[0];
+                }
+            }
+            if (!user) {
+                const [rows] = await db.execute("SELECT id, email, name, role, auth_source, external_user_id, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, suspended_at FROM users WHERE LOWER(TRIM(email)) = ?", [email]);
+                if (rows && rows.length > 0) {
+                    user = rows[0];
+                }
+            }
             if (!user) {
                 // Create new user from SSO
                 const role = await getInitialAdminRole(db);
                 const [result] = await db.execute(`INSERT INTO users (
-            email, password, name, role, auth_source, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, plan_synced_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`, [
+            email, password, name, role, auth_source, external_user_id, external_plan_id, external_plan_name, flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json, plan_synced_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`, [
                     email,
                     "SSO_USER_" + Math.random().toString(36).substring(2, 15),
                     name || "",
                     role,
                     "seamlessqrcode",
+                    externalUserId || null,
                     planId,
                     planName,
                     flipbooksLimit,
@@ -1505,6 +1541,7 @@ async function startServer() {
                     name: name || "",
                     role,
                     auth_source: "seamlessqrcode",
+                    external_user_id: externalUserId || null,
                     external_plan_id: planId,
                     external_plan_name: planName,
                     flipbooks_limit: flipbooksLimit,
@@ -1519,11 +1556,30 @@ async function startServer() {
                     entityType: "user",
                     entityId: result.insertId
                 });
-                console.log("[SSO] Created new user:", email);
+                console.log("[SSO] Created new user:", email, externalUserId ? `(Seamless QR Code ID: ${externalUserId})` : "");
             }
             else {
                 if (user.suspended_at) {
                     return res.status(403).json({ errors: [{ title: "This account has been suspended" }] });
+                }
+                // AUTO-SYNC EMAIL: If user's email was changed in app.seamlessqrcode.com, update in flipbook
+                if (user.email.toLowerCase().trim() !== email) {
+                    const prevEmail = user.email;
+                    await db.execute("UPDATE users SET email = ?, plan_synced_at = NOW() WHERE id = ?", [email, user.id]);
+                    await createAdminNotification(db, {
+                        type: "info",
+                        title: "User email updated",
+                        message: `User email automatically updated from ${prevEmail} to ${email} via Seamless QR Code sync.`,
+                        entityType: "user",
+                        entityId: user.id
+                    });
+                    console.log(`[SSO] User email updated for #${user.id}: ${prevEmail} -> ${email}`);
+                    user.email = email;
+                }
+                // Link external_user_id if not yet associated
+                if (externalUserId && user.external_user_id !== externalUserId) {
+                    await db.execute("UPDATE users SET external_user_id = ? WHERE id = ?", [externalUserId, user.id]);
+                    user.external_user_id = externalUserId;
                 }
                 // Keep SSO-linked plan metadata in sync with Seamless QR Code.
                 const nextName = name || user.name || "";
@@ -1995,6 +2051,7 @@ async function startServer() {
           u.name,
           u.role,
           u.auth_source,
+          u.external_user_id,
           u.suspended_at,
           u.suspended_by,
           u.created_at,
@@ -2456,6 +2513,153 @@ async function startServer() {
         catch (err) {
             console.error(`DELETE /api/admin/users/${req.params.id} - Error:`, err);
             res.status(500).json({ error: "Failed to delete user" });
+        }
+    });
+    app.post("/api/admin/users/:id/email", requireAdminApiKey, async (req, res) => {
+        const db = await getPool();
+        if (!db)
+            return res.status(500).json({ error: "Database not connected" });
+        const userId = Number(req.params.id);
+        const actorUserId = Number(req.body?.actorUserId);
+        const newEmail = normalizeOptionalString(req.body?.email)?.toLowerCase().trim();
+        if (!Number.isInteger(userId) || userId <= 0) {
+            return res.status(400).json({ error: "Invalid user id" });
+        }
+        if (!newEmail || !newEmail.includes("@")) {
+            return res.status(400).json({ error: "A valid email address is required" });
+        }
+        try {
+            const actorUser = await getActorUser(db, actorUserId);
+            if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+                return res.status(403).json({ error: "Only admins can edit user email addresses" });
+            }
+            const [rows] = await db.execute("SELECT id, email, role FROM users WHERE id = ?", [userId]);
+            const targetUser = rows[0];
+            if (!targetUser) {
+                return res.status(404).json({ error: "User not found" });
+            }
+            if (targetUser.email.toLowerCase().trim() === newEmail) {
+                return res.json({ id: targetUser.id, email: targetUser.email, updated: false });
+            }
+            // Check if new email is already taken
+            const [conflictRows] = await db.execute("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id <> ?", [newEmail, userId]);
+            if (conflictRows && conflictRows.length > 0) {
+                return res.status(409).json({ error: `Email ${newEmail} is already in use by another account` });
+            }
+            const oldEmail = targetUser.email;
+            await db.execute("UPDATE users SET email = ?, plan_synced_at = NOW() WHERE id = ?", [newEmail, userId]);
+            await createAdminNotification(db, {
+                type: "info",
+                title: "User email updated by admin",
+                message: `${actorUser.email} updated user #${userId} email from ${oldEmail} to ${newEmail}.`,
+                entityType: "user",
+                entityId: userId,
+                actorUserId: actorUser.id
+            });
+            console.log(`[Admin] Email updated for user #${userId}: ${oldEmail} -> ${newEmail} by ${actorUser.email}`);
+            res.json({
+                id: userId,
+                email: newEmail,
+                previousEmail: oldEmail,
+                updated: true
+            });
+        }
+        catch (err) {
+            console.error(`POST /api/admin/users/${req.params.id}/email - Error:`, err);
+            res.status(500).json({ error: "Failed to update user email: " + err.message });
+        }
+    });
+    // Dedicated sync endpoint for email and profile changes from app.seamlessqrcode.com
+    app.post(["/admin-api/sso/sync-user", "/admin-api/users/update-email", "/api/external/user-sync"], async (req, res) => {
+        if (!fs.existsSync(CONFIG_PATH)) {
+            return res.status(400).json({ error: "App not configured" });
+        }
+        const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+        const authHeader = req.header("Authorization");
+        const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : (req.header("x-app-api-key") || null);
+        if (!token || token !== config.appApiKey) {
+            return res.status(401).json({ error: "Unauthorized: Invalid API key" });
+        }
+        const db = await getPool();
+        if (!db)
+            return res.status(500).json({ error: "Database not connected" });
+        const newEmail = normalizeOptionalString(req.body?.new_email ?? req.body?.newEmail ?? req.body?.email)?.toLowerCase().trim();
+        const oldEmail = normalizeOptionalString(req.body?.old_email ?? req.body?.oldEmail)?.toLowerCase().trim();
+        const externalUserId = normalizeOptionalString(req.body?.user_id ?? req.body?.userId ?? req.body?.id ?? req.body?.external_id ?? req.body?.external_user_id);
+        const name = normalizeOptionalString(req.body?.name);
+        if (!newEmail && !oldEmail && !externalUserId) {
+            return res.status(400).json({ error: "Missing user identifiers (new_email, old_email, or user_id required)" });
+        }
+        try {
+            let targetUser = null;
+            // 1. Find by external_user_id (Seamless QR Code ID)
+            if (externalUserId) {
+                const [rows] = await db.execute("SELECT id, email, name, role, external_user_id FROM users WHERE external_user_id = ?", [externalUserId]);
+                targetUser = rows[0];
+            }
+            // 2. Find by old_email
+            if (!targetUser && oldEmail) {
+                const [rows] = await db.execute("SELECT id, email, name, role, external_user_id FROM users WHERE LOWER(TRIM(email)) = ?", [oldEmail]);
+                targetUser = rows[0];
+            }
+            // 3. Find by new_email
+            if (!targetUser && newEmail) {
+                const [rows] = await db.execute("SELECT id, email, name, role, external_user_id FROM users WHERE LOWER(TRIM(email)) = ?", [newEmail]);
+                targetUser = rows[0];
+            }
+            if (!targetUser) {
+                return res.status(404).json({ error: "User not found to synchronize" });
+            }
+            const updates = [];
+            const params = [];
+            let emailChanged = false;
+            const previousEmail = targetUser.email;
+            if (newEmail && newEmail !== targetUser.email.toLowerCase().trim()) {
+                const [conflict] = await db.execute("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id <> ?", [newEmail, targetUser.id]);
+                if (conflict && conflict.length > 0) {
+                    return res.status(409).json({ error: `Email ${newEmail} is already assigned to another account in flipbook` });
+                }
+                updates.push("email = ?");
+                params.push(newEmail);
+                emailChanged = true;
+            }
+            if (name && name !== targetUser.name) {
+                updates.push("name = ?");
+                params.push(name);
+            }
+            if (externalUserId && targetUser.external_user_id !== externalUserId) {
+                updates.push("external_user_id = ?");
+                params.push(externalUserId);
+            }
+            if (updates.length > 0) {
+                updates.push("plan_synced_at = NOW()");
+                params.push(targetUser.id);
+                await db.execute(`UPDATE users SET ${updates.join(", ")} WHERE id = ?`, params);
+                if (emailChanged) {
+                    await createAdminNotification(db, {
+                        type: "info",
+                        title: "User email updated",
+                        message: `User email was updated from ${previousEmail} to ${newEmail} via Seamless QR Code sync.`,
+                        entityType: "user",
+                        entityId: targetUser.id
+                    });
+                    console.log(`[Sync] Updated email for user #${targetUser.id}: ${previousEmail} -> ${newEmail}`);
+                }
+            }
+            res.json({
+                success: true,
+                message: "User synchronized successfully",
+                user: {
+                    id: targetUser.id,
+                    email: newEmail || targetUser.email,
+                    previousEmail: emailChanged ? previousEmail : undefined,
+                    externalUserId: externalUserId || targetUser.external_user_id
+                }
+            });
+        }
+        catch (err) {
+            console.error("[Sync] User email sync error:", err);
+            res.status(500).json({ error: "Failed to sync user: " + err.message });
         }
     });
     app.post("/api/admin/impersonate", requireAdminApiKey, async (req, res) => {
