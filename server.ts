@@ -8,7 +8,16 @@ import { fileURLToPath } from "url";
 import sharp from "sharp";
 import bcrypt from "bcrypt";
 import dotenv from "dotenv";
-import nodemailer from "nodemailer";
+
+async function loadNodemailer(): Promise<any> {
+  try {
+    const mod: any = await import("nodemailer");
+    return mod?.default || mod;
+  } catch (err) {
+    console.warn("[Email] nodemailer package is not installed yet. Run `npm install` to enable SMTP emails.");
+    return null;
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, "config.json");
@@ -1080,7 +1089,12 @@ async function sendReplacementAnalysisEmail(
       costPerCopy: savings.costPerCopy
     });
 
-    const transporter = nodemailer.createTransport({
+    const mailer = await loadNodemailer();
+    if (!mailer) {
+      throw new Error("nodemailer package is not installed on the server. Run `npm install` and restart the app.");
+    }
+
+    const transporter = mailer.createTransport({
       host: smtp.host,
       port: smtp.port,
       secure: smtp.secure,
@@ -1943,44 +1957,76 @@ async function initDatabase(connection: mysql.Pool) {
     )
   `);
 
-  await connection.execute(`
-    CREATE TABLE IF NOT EXISTS flipbook_versions (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      flipbook_id VARCHAR(255) NOT NULL,
-      version_number INT NOT NULL,
-      name VARCHAR(255),
-      page_count INT DEFAULT 0,
-      storage_subpath VARCHAR(255) NOT NULL,
-      pages_json LONGTEXT,
-      settings_json LONGTEXT,
-      overlays_json LONGTEXT,
-      texts_json LONGTEXT,
-      ocr_json LONGTEXT,
-      text_edits_json LONGTEXT,
-      change_note VARCHAR(255) NULL,
-      created_by_user_id INT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_flipbook_versions_lookup (flipbook_id, version_number DESC),
-      INDEX idx_flipbook_versions_created_at (flipbook_id, created_at DESC),
-      CONSTRAINT fk_flipbook_versions_flipbook
-        FOREIGN KEY (flipbook_id) REFERENCES flipbooks(id)
-        ON DELETE CASCADE
-    )
-  `);
+  try {
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS flipbook_versions (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        flipbook_id VARCHAR(255) NOT NULL,
+        version_number INT NOT NULL,
+        name VARCHAR(255),
+        page_count INT DEFAULT 0,
+        storage_subpath VARCHAR(255) NOT NULL,
+        pages_json LONGTEXT,
+        settings_json LONGTEXT,
+        overlays_json LONGTEXT,
+        texts_json LONGTEXT,
+        ocr_json LONGTEXT,
+        text_edits_json LONGTEXT,
+        change_note VARCHAR(255) NULL,
+        created_by_user_id INT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_flipbook_versions_lookup (flipbook_id(191), version_number),
+        INDEX idx_flipbook_versions_created_at (flipbook_id(191), created_at),
+        CONSTRAINT fk_flipbook_versions_flipbook
+          FOREIGN KEY (flipbook_id) REFERENCES flipbooks(id)
+          ON DELETE CASCADE
+      )
+    `);
+  } catch (verErr) {
+    console.warn("[DB] Creating flipbook_versions without FK fallback:", verErr);
+    try {
+      await connection.execute(`
+        CREATE TABLE IF NOT EXISTS flipbook_versions (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          flipbook_id VARCHAR(255) NOT NULL,
+          version_number INT NOT NULL,
+          name VARCHAR(255),
+          page_count INT DEFAULT 0,
+          storage_subpath VARCHAR(255) NOT NULL,
+          pages_json LONGTEXT,
+          settings_json LONGTEXT,
+          overlays_json LONGTEXT,
+          texts_json LONGTEXT,
+          ocr_json LONGTEXT,
+          text_edits_json LONGTEXT,
+          change_note VARCHAR(255) NULL,
+          created_by_user_id INT NULL,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_flipbook_versions_lookup (flipbook_id(191), version_number)
+        )
+      `);
+    } catch (fallbackErr) {
+      console.warn("[DB] Failed to create flipbook_versions table:", fallbackErr);
+    }
+  }
 
-  await connection.execute(`
-    CREATE TABLE IF NOT EXISTS flipbook_email_logs (
-      id BIGINT AUTO_INCREMENT PRIMARY KEY,
-      flipbook_id VARCHAR(255) NULL,
-      user_id INT NULL,
-      recipient_email VARCHAR(255) NOT NULL,
-      subject VARCHAR(255) NOT NULL,
-      status VARCHAR(32) NOT NULL,
-      error_message TEXT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_flipbook_email_logs_user (user_id, created_at DESC)
-    )
-  `);
+  try {
+    await connection.execute(`
+      CREATE TABLE IF NOT EXISTS flipbook_email_logs (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        flipbook_id VARCHAR(255) NULL,
+        user_id INT NULL,
+        recipient_email VARCHAR(255) NOT NULL,
+        subject VARCHAR(255) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        error_message TEXT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_flipbook_email_logs_user (user_id, created_at)
+      )
+    `);
+  } catch (emailLogErr) {
+    console.warn("[DB] Failed to create flipbook_email_logs table:", emailLogErr);
+  }
 
   await connection.execute(`
     CREATE TABLE IF NOT EXISTS admin_notifications (
@@ -2821,7 +2867,12 @@ async function startServer() {
         isTest: true
       });
 
-      const transporter = nodemailer.createTransport({
+      const mailer = await loadNodemailer();
+      if (!mailer) {
+        return res.status(500).json({ error: "nodemailer package is not installed on the server. Run 'Run NPM Install' in cPanel Node.js App and restart." });
+      }
+
+      const transporter = mailer.createTransport({
         host: smtp.host,
         port: smtp.port,
         secure: smtp.secure,
