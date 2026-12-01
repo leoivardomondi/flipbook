@@ -6,7 +6,7 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import HTMLFlipBook from 'react-pageflip';
 import { usePdf } from './hooks/usePdf';
-import { Upload, ChevronLeft, ChevronRight, Maximize2, Minimize2, ZoomIn, ZoomOut, FileText, X, LogOut, Plus, Link as LinkIcon, Trash2, ArrowLeft, Loader2, Users, Shield, BarChart, UserCircle, Instagram, MessageCircle, Mail, Search, Share2, Download, SlidersHorizontal, Volume2, VolumeX, Eye, EyeOff, CheckCircle2, AlertTriangle, Info, Bell, KeyRound, UserPlus, Type as TypeIcon, Settings2, MousePointer2, LayoutDashboard, Database, RefreshCw, Plug, Code2, Wrench, Undo2, Redo2, Sparkles, ArrowRightLeft } from 'lucide-react';
+import { Upload, ChevronLeft, ChevronRight, Maximize2, Minimize2, ZoomIn, ZoomOut, FileText, X, LogOut, Plus, Link as LinkIcon, Trash2, ArrowLeft, Loader2, Users, Shield, BarChart, UserCircle, Instagram, MessageCircle, Mail, Search, Share2, Download, SlidersHorizontal, Volume2, VolumeX, Eye, EyeOff, CheckCircle2, AlertTriangle, Info, Bell, KeyRound, UserPlus, Type as TypeIcon, Settings2, MousePointer2, LayoutDashboard, Database, RefreshCw, Plug, Code2, Wrench, Undo2, Redo2, Sparkles, ArrowRightLeft, History, RotateCcw, Send } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from './utils/cn';
 import * as QRCode from 'qrcode';
@@ -966,8 +966,45 @@ function AppContent() {
     nvidiaOcrApiKey: '',
     nvidiaOcrApiKeySet: false,
     nvidiaOcrApiKeyMasked: '',
-    clearNvidiaOcrApiKey: false
+    clearNvidiaOcrApiKey: false,
+    maxVersionsPerFlipbook: 10,
+    smtpEnabled: false,
+    replacementEmailEnabled: true,
+    smtpHost: '',
+    smtpPort: 587,
+    smtpSecure: false,
+    smtpUser: '',
+    smtpPass: '',
+    smtpPassSet: false,
+    smtpPassMasked: '',
+    clearSmtpPass: false,
+    smtpFromName: 'Seamless Flipbook',
+    smtpFromEmail: '',
+    printSavingsCurrency: 'KES',
+    printCopiesPerUpdate: 50,
+    printCostPerCopy: 150
   });
+  const [testEmailTarget, setTestEmailTarget] = useState('');
+  const [testEmailLoading, setTestEmailLoading] = useState(false);
+  const [versionHistoryTarget, setVersionHistoryTarget] = useState<any | null>(null);
+  const [versionHistoryLoading, setVersionHistoryLoading] = useState(false);
+  const [versionHistoryData, setVersionHistoryData] = useState<{
+    flipbook?: { id: string; name: string; pageCount: number; replacementCount: number; updatedAt: string; thumbnailUrl: string };
+    savingsSummary?: { accountTotalReplacements: number; estimatedCopiesAvoided: number; estimatedCostSaved: number; currency: string; copiesPerUpdate: number; costPerCopy: number };
+    versions: Array<{
+      id: number;
+      versionNumber: number;
+      name: string;
+      pageCount: number;
+      changeNote: string;
+      createdAt: string;
+      createdByEmail?: string | null;
+      createdByName?: string | null;
+      thumbnailUrl: string;
+    }>;
+  } | null>(null);
+  const [restoringVersionId, setRestoringVersionId] = useState<number | null>(null);
+  const [deletingVersionId, setDeletingVersionId] = useState<number | null>(null);
   const [adminSection, setAdminSection] = useState<AdminSection>('dashboard');
   const [fontCatalog, setFontCatalog] = useState<FontCatalogItem[]>([]);
   const [fontCatalogSource, setFontCatalogSource] = useState<'fallback' | 'google'>('fallback');
@@ -2022,7 +2059,23 @@ function AppContent() {
           nvidiaOcrApiKey: '',
           nvidiaOcrApiKeySet: Boolean(configData.nvidiaOcrApiKeySet),
           nvidiaOcrApiKeyMasked: configData.nvidiaOcrApiKeyMasked || '',
-          clearNvidiaOcrApiKey: false
+          clearNvidiaOcrApiKey: false,
+          maxVersionsPerFlipbook: configData.maxVersionsPerFlipbook !== undefined ? Number(configData.maxVersionsPerFlipbook) : 10,
+          smtpEnabled: Boolean(configData.smtpEnabled),
+          replacementEmailEnabled: configData.replacementEmailEnabled !== undefined ? Boolean(configData.replacementEmailEnabled) : true,
+          smtpHost: configData.smtpHost || '',
+          smtpPort: Number(configData.smtpPort) || 587,
+          smtpSecure: Boolean(configData.smtpSecure),
+          smtpUser: configData.smtpUser || '',
+          smtpPass: '',
+          smtpPassSet: Boolean(configData.smtpPassSet),
+          smtpPassMasked: configData.smtpPassMasked || '',
+          clearSmtpPass: false,
+          smtpFromName: configData.smtpFromName || 'Seamless Flipbook',
+          smtpFromEmail: configData.smtpFromEmail || '',
+          printSavingsCurrency: configData.printSavingsCurrency || 'KES',
+          printCopiesPerUpdate: Number(configData.printCopiesPerUpdate) || 50,
+          printCostPerCopy: configData.printCostPerCopy !== undefined ? Number(configData.printCostPerCopy) : 150
         });
       } else {
         const errText = await configRes.text();
@@ -2165,6 +2218,20 @@ function AppContent() {
           nvidiaOcrModel: adminConfig.nvidiaOcrModel,
           nvidiaOcrApiKey: adminConfig.nvidiaOcrApiKey,
           clearNvidiaOcrApiKey: adminConfig.clearNvidiaOcrApiKey,
+          maxVersionsPerFlipbook: adminConfig.maxVersionsPerFlipbook,
+          smtpEnabled: adminConfig.smtpEnabled,
+          replacementEmailEnabled: adminConfig.replacementEmailEnabled,
+          smtpHost: adminConfig.smtpHost,
+          smtpPort: adminConfig.smtpPort,
+          smtpSecure: adminConfig.smtpSecure,
+          smtpUser: adminConfig.smtpUser,
+          smtpPass: adminConfig.smtpPass,
+          clearSmtpPass: adminConfig.clearSmtpPass,
+          smtpFromName: adminConfig.smtpFromName,
+          smtpFromEmail: adminConfig.smtpFromEmail,
+          printSavingsCurrency: adminConfig.printSavingsCurrency,
+          printCopiesPerUpdate: adminConfig.printCopiesPerUpdate,
+          printCostPerCopy: adminConfig.printCostPerCopy,
           actorUserId: user?.id
         })
       });
@@ -2178,6 +2245,42 @@ function AppContent() {
     } catch (err) {
       console.error('Save admin config failed', err);
       notify('error', 'Failed to save admin config');
+    }
+  };
+
+  const sendTestReplacementEmail = async () => {
+    setTestEmailLoading(true);
+    try {
+      let currentApiKey = adminApiKey;
+      if (!currentApiKey) {
+        const keyRes = await fetch('/api/admin/api-key');
+        if (keyRes.ok) {
+          const keyData = await keyRes.json();
+          currentApiKey = keyData.apiKey || null;
+          if (currentApiKey) setAdminApiKey(currentApiKey);
+        }
+      }
+      const res = await fetch('/api/admin/test-email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-app-api-key': currentApiKey || ''
+        },
+        body: JSON.stringify({
+          actorUserId: user?.id,
+          toEmail: testEmailTarget.trim() || user?.email || ''
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        notify('success', `Test replacement analysis email sent to ${data.recipient || testEmailTarget || user?.email}`);
+      } else {
+        notify('error', data.error || 'Failed to send test email');
+      }
+    } catch (err: any) {
+      notify('error', err?.message || 'Failed to send test email');
+    } finally {
+      setTestEmailLoading(false);
     }
   };
 
@@ -2618,8 +2721,14 @@ function AppContent() {
       console.log(`Response received in ${duration}s:`, res.status, res.statusText);
       
       if (res.ok) {
+        const resultData = await res.json().catch(() => ({}));
         console.log("Save successful, updating UI...");
         setSaveProgressMessage('Publish complete. Returning to dashboard...');
+        if (isEdit && resultData?.archivedVersionNumber) {
+          notify('success', `Flipbook updated! Previous copy saved as Version #${resultData.archivedVersionNumber} in Version History.`);
+        } else if (isEdit) {
+          notify('success', 'Flipbook updated successfully.');
+        }
         
         // Clear local state
         setFlipbookName('');
@@ -3329,6 +3438,327 @@ function AppContent() {
             </button>
           </div>
         </form>
+      </div>
+    );
+  };
+
+  const openVersionHistory = async (flipbook: any) => {
+    setVersionHistoryTarget(flipbook);
+    setVersionHistoryData(null);
+    setVersionHistoryLoading(true);
+    try {
+      const res = await fetch(`/api/flipbooks/${flipbook.id}/versions`);
+      if (res.ok) {
+        const data = await res.json();
+        setVersionHistoryData(data);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify('error', err.error || 'Failed to load version history');
+      }
+    } catch (e) {
+      console.error('Failed to load version history', e);
+      notify('error', 'Failed to load version history');
+    } finally {
+      setVersionHistoryLoading(false);
+    }
+  };
+
+  const closeVersionHistory = () => {
+    if (restoringVersionId !== null) return;
+    setVersionHistoryTarget(null);
+    setVersionHistoryData(null);
+  };
+
+  const restoreFlipbookVersion = (version: { id: number; versionNumber: number; name: string }) => {
+    if (!versionHistoryTarget) return;
+    openConfirm({
+      title: `Restore Version #${version.versionNumber}?`,
+      message: `Your current live version of "${versionHistoryTarget.name}" will be backed up automatically first, and Version #${version.versionNumber} will become the live flipbook immediately.`,
+      confirmText: `Restore Version #${version.versionNumber}`,
+      cancelText: 'Cancel',
+      onConfirm: async () => {
+        setRestoringVersionId(version.id);
+        try {
+          const isAdminActing = Boolean(user?.impersonated) || isAdminRole(user?.role);
+          const actorUserId = user?.impersonated
+            ? (originalAdmin?.id ?? user.impersonatedByAdminId ?? null)
+            : (isAdminRole(user?.role) ? user?.id ?? null : null);
+
+          let currentApiKey = adminApiKey;
+          if (isAdminActing && !currentApiKey) {
+            try {
+              const keyRes = await fetch('/api/admin/api-key');
+              if (keyRes.ok) {
+                const keyData = await keyRes.json();
+                currentApiKey = keyData.apiKey || null;
+                if (currentApiKey) setAdminApiKey(currentApiKey);
+              }
+            } catch {}
+          }
+
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (isAdminActing && currentApiKey) headers['x-app-api-key'] = currentApiKey;
+
+          const res = await fetch(`/api/flipbooks/${versionHistoryTarget.id}/versions/${version.id}/restore`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              userId: user?.id,
+              actorUserId
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            notify(
+              'success',
+              data.backupVersionNumber
+                ? `Restored Version #${version.versionNumber}! Previous live copy was backed up as Version #${data.backupVersionNumber}.`
+                : `Restored Version #${version.versionNumber} successfully!`
+            );
+            if (user?.id) fetchFlipbooks(user.id);
+            if (view === 'admin') fetchAdminData();
+            await openVersionHistory(versionHistoryTarget);
+          } else {
+            notify('error', data.error || 'Failed to restore version');
+          }
+        } catch (err) {
+          console.error('Restore version failed', err);
+          notify('error', 'Failed to restore version');
+        } finally {
+          setRestoringVersionId(null);
+        }
+      }
+    });
+  };
+
+  const deleteFlipbookVersion = (version: { id: number; versionNumber: number }) => {
+    if (!versionHistoryTarget) return;
+    openConfirm({
+      title: `Delete Version #${version.versionNumber}?`,
+      message: `This will permanently remove the archived files for Version #${version.versionNumber}. Your current live flipbook will not be affected.`,
+      confirmText: 'Delete Copy',
+      cancelText: 'Cancel',
+      tone: 'danger',
+      onConfirm: async () => {
+        setDeletingVersionId(version.id);
+        try {
+          const isAdminActing = Boolean(user?.impersonated) || isAdminRole(user?.role);
+          const actorUserId = user?.impersonated
+            ? (originalAdmin?.id ?? user.impersonatedByAdminId ?? null)
+            : (isAdminRole(user?.role) ? user?.id ?? null : null);
+
+          let currentApiKey = adminApiKey;
+          if (isAdminActing && !currentApiKey) {
+            try {
+              const keyRes = await fetch('/api/admin/api-key');
+              if (keyRes.ok) {
+                const keyData = await keyRes.json();
+                currentApiKey = keyData.apiKey || null;
+                if (currentApiKey) setAdminApiKey(currentApiKey);
+              }
+            } catch {}
+          }
+
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (isAdminActing && currentApiKey) headers['x-app-api-key'] = currentApiKey;
+
+          const res = await fetch(`/api/flipbooks/${versionHistoryTarget.id}/versions/${version.id}`, {
+            method: 'DELETE',
+            headers,
+            body: JSON.stringify({ userId: user?.id, actorUserId })
+          });
+          if (res.ok) {
+            notify('success', `Deleted archived Version #${version.versionNumber}`);
+            if (user?.id) fetchFlipbooks(user.id);
+            if (view === 'admin') fetchAdminData();
+            await openVersionHistory(versionHistoryTarget);
+          } else {
+            const data = await res.json().catch(() => ({}));
+            notify('error', data.error || 'Failed to delete archived version');
+          }
+        } catch (err) {
+          console.error('Delete version failed', err);
+          notify('error', 'Failed to delete archived version');
+        } finally {
+          setDeletingVersionId(null);
+        }
+      }
+    });
+  };
+
+  const renderVersionHistoryModal = () => {
+    if (!versionHistoryTarget) return null;
+    const summary = versionHistoryData?.savingsSummary;
+    const liveBook = versionHistoryData?.flipbook;
+    const versions = versionHistoryData?.versions || [];
+
+    return (
+      <div
+        className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50"
+        onClick={closeVersionHistory}
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="bg-white rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden"
+        >
+          <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                <History className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900 truncate">
+                  Version History — {liveBook?.name || versionHistoryTarget.name}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Restore any previous copy with one click. Your QR code &amp; link stay the same.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={closeVersionHistory}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors"
+              aria-label="Close version history"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="p-6 overflow-y-auto space-y-4">
+            {versionHistoryLoading ? (
+              <div className="py-12 flex flex-col items-center justify-center text-slate-400 gap-2">
+                <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
+                <span className="text-xs">Loading previous copies...</span>
+              </div>
+            ) : (
+              <>
+                {summary && summary.accountTotalReplacements > 0 && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 text-emerald-950">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                      Account Printing Savings Analysis
+                    </p>
+                    <p className="text-xs sm:text-sm mt-1 leading-relaxed text-emerald-900">
+                      You have replaced flipbooks/menus <span className="font-bold">{summary.accountTotalReplacements}</span>{' '}
+                      {summary.accountTotalReplacements === 1 ? 'time' : 'times'} across your account — avoiding an estimated{' '}
+                      <span className="font-bold">{summary.estimatedCopiesAvoided.toLocaleString()}</span> printed copies and saving roughly{' '}
+                      <span className="font-bold">
+                        {summary.currency} {Math.round(summary.estimatedCostSaved).toLocaleString()}
+                      </span>{' '}
+                      in printing expenses!
+                    </p>
+                  </div>
+                )}
+
+                {liveBook && (
+                  <div className="flex items-center gap-4 p-3.5 rounded-xl border border-blue-200 bg-blue-50/50">
+                    <img
+                      src={liveBook.thumbnailUrl}
+                      alt=""
+                      className="w-14 h-16 object-cover rounded-lg border border-blue-200 bg-white shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-full bg-blue-600 text-white">
+                          Current Live
+                        </span>
+                        <span className="text-xs font-semibold text-slate-900 truncate">{liveBook.name}</span>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-1">
+                        {liveBook.pageCount} {liveBook.pageCount === 1 ? 'page' : 'pages'} • Replaced {liveBook.replacementCount}{' '}
+                        {liveBook.replacementCount === 1 ? 'time' : 'times'} • Updated {formatDashboardDate(liveBook.updatedAt)}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {versions.length === 0 ? (
+                  <div className="py-10 text-center border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                    <History className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                    <p className="text-sm font-medium text-slate-600">No previous copies saved yet</p>
+                    <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
+                      Whenever you replace this flipbook&apos;s PDF, the outgoing copy will automatically be saved here so you can roll back anytime.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <p className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                      Saved Previous Copies ({versions.length})
+                    </p>
+                    {versions.map((ver) => (
+                      <div
+                        key={ver.id}
+                        className="flex flex-col sm:flex-row sm:items-center gap-3 p-3.5 rounded-xl border border-slate-200 bg-white hover:border-slate-300 transition-colors"
+                      >
+                        <div className="flex items-center gap-3 flex-1 min-w-0">
+                          <img
+                            src={ver.thumbnailUrl}
+                            alt=""
+                            className="w-12 h-14 object-cover rounded-lg border border-slate-200 bg-slate-50 shrink-0"
+                            loading="lazy"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-slate-100 text-slate-700">
+                                Version #{ver.versionNumber}
+                              </span>
+                              <span className="text-xs font-semibold text-slate-900 truncate">{ver.name}</span>
+                            </div>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              {ver.pageCount} {ver.pageCount === 1 ? 'page' : 'pages'} • {new Date(ver.createdAt).toLocaleString()}
+                            </p>
+                            <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                              {ver.changeNote}
+                              {ver.createdByEmail ? ` • by ${ver.createdByName || ver.createdByEmail}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                          <button
+                            type="button"
+                            disabled={restoringVersionId !== null}
+                            onClick={() => restoreFlipbookVersion(ver)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                          >
+                            {restoringVersionId === ver.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            )}
+                            Restore
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingVersionId === ver.id || restoringVersionId !== null}
+                            onClick={() => deleteFlipbookVersion(ver)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                            title="Delete archived copy"
+                          >
+                            {deletingVersionId === ver.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="px-6 py-3 border-t border-slate-100 bg-slate-50/70 flex justify-end">
+            <button
+              type="button"
+              onClick={closeVersionHistory}
+              className="px-4 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              Close
+            </button>
+          </div>
+        </div>
       </div>
     );
   };
@@ -4453,6 +4883,7 @@ function AppContent() {
         </motion.div>
         <ToastViewport />
         {renderTransferModal()}
+        {renderVersionHistoryModal()}
         {renderConfirmModal()}
       </div>
     );
@@ -4719,6 +5150,18 @@ function AppContent() {
                     title="Analytics"
                   >
                     <BarChart className="w-4 h-4" />
+                  </button>
+                  <button
+                    onClick={() => openVersionHistory(fb)}
+                    className="relative p-2 bg-slate-100 hover:bg-indigo-100 hover:text-indigo-700 rounded-lg text-slate-600 transition-colors"
+                    title={`Version History (${fb.version_count || 0} saved copies)`}
+                  >
+                    <History className="w-4 h-4" />
+                    {Number(fb.version_count || 0) > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-indigo-600 text-white text-[9px] font-bold flex items-center justify-center">
+                        {fb.version_count}
+                      </span>
+                    )}
                   </button>
                   {canEditPdfDirectly && (
                     <button 
@@ -5875,6 +6318,207 @@ function AppContent() {
                       </label>
                     </div>
                   </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h5 className="text-sm font-bold text-slate-900">Version History &amp; Replacement Analysis Emails</h5>
+                        <p className="text-xs text-slate-500">
+                          Automatically archive previous copies before PDF replacement and email users a replacement &amp; print-savings summary.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-4">
+                        <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                          <input
+                            type="checkbox"
+                            checked={adminConfig.smtpEnabled}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpEnabled: e.target.checked }))}
+                          />
+                          SMTP Enabled
+                        </label>
+                        <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                          <input
+                            type="checkbox"
+                            checked={adminConfig.replacementEmailEnabled}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, replacementEmailEnabled: e.target.checked }))}
+                          />
+                          Send Replacement Emails
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-500">Max Previous Copies / Flipbook</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={adminConfig.maxVersionsPerFlipbook}
+                          disabled={!isSuperAdmin}
+                          onChange={(e) => setAdminConfig(prev => ({ ...prev, maxVersionsPerFlipbook: Math.max(0, Number(e.target.value) || 0) }))}
+                          className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                          placeholder="10 (0 = unlimited)"
+                        />
+                        <p className="text-[11px] text-slate-400 mt-1">Set 0 to keep unlimited previous copies.</p>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-500">SMTP Host</label>
+                        <input
+                          value={adminConfig.smtpHost}
+                          disabled={!isSuperAdmin}
+                          onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpHost: e.target.value }))}
+                          className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                          placeholder="mail.yourdomain.com"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs text-slate-500">SMTP Port</label>
+                          <input
+                            type="number"
+                            value={adminConfig.smtpPort}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpPort: Number(e.target.value) || 587 }))}
+                            className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                            placeholder="587"
+                          />
+                        </div>
+                        <label className="flex items-end gap-2 text-xs text-slate-600 pb-2.5">
+                          <input
+                            type="checkbox"
+                            checked={adminConfig.smtpSecure}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpSecure: e.target.checked }))}
+                          />
+                          SSL/TLS (465)
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-500">SMTP Username</label>
+                        <input
+                          value={adminConfig.smtpUser}
+                          disabled={!isSuperAdmin}
+                          onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpUser: e.target.value }))}
+                          className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                          placeholder="noreply@smqr.link"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
+                        <div>
+                          <label className="block text-xs text-slate-500">SMTP Password</label>
+                          <input
+                            type="password"
+                            value={adminConfig.smtpPass}
+                            disabled={!isSuperAdmin || adminConfig.clearSmtpPass}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpPass: e.target.value }))}
+                            className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                            placeholder={adminConfig.smtpPassSet ? `Current: ${adminConfig.smtpPassMasked || 'saved'}` : 'SMTP password'}
+                          />
+                        </div>
+                        <label className="flex items-end gap-2 text-xs text-slate-600 pb-2.5">
+                          <input
+                            type="checkbox"
+                            checked={adminConfig.clearSmtpPass}
+                            disabled={!isSuperAdmin || !adminConfig.smtpPassSet}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, clearSmtpPass: e.target.checked, smtpPass: e.target.checked ? '' : prev.smtpPass }))}
+                          />
+                          Clear
+                        </label>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-500">From Name</label>
+                        <input
+                          value={adminConfig.smtpFromName}
+                          disabled={!isSuperAdmin}
+                          onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpFromName: e.target.value }))}
+                          className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                          placeholder="Seamless Flipbook"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-500">From Email</label>
+                        <input
+                          type="email"
+                          value={adminConfig.smtpFromEmail}
+                          disabled={!isSuperAdmin}
+                          onChange={(e) => setAdminConfig(prev => ({ ...prev, smtpFromEmail: e.target.value }))}
+                          className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                          placeholder="noreply@smqr.link"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                      <p className="text-xs font-semibold text-slate-700">Printing Cost Savings Formula (shown in Replacement Emails &amp; History)</p>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-xs text-slate-500">Currency</label>
+                          <input
+                            value={adminConfig.printSavingsCurrency}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, printSavingsCurrency: e.target.value.toUpperCase() }))}
+                            className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                            placeholder="KES"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-500">Est. Printed Copies / Update</label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={adminConfig.printCopiesPerUpdate}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, printCopiesPerUpdate: Math.max(1, Number(e.target.value) || 1) }))}
+                            className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                            placeholder="50"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-500">Est. Print Cost / Copy</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={adminConfig.printCostPerCopy}
+                            disabled={!isSuperAdmin}
+                            onChange={(e) => setAdminConfig(prev => ({ ...prev, printCostPerCopy: Math.max(0, Number(e.target.value) || 0) }))}
+                            className="w-full px-3 py-2 border rounded-lg disabled:bg-slate-100 disabled:text-slate-500 bg-white"
+                            placeholder="150"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                        Example (20 replacements): avoids ~{(20 * (Number(adminConfig.printCopiesPerUpdate) || 50)).toLocaleString()} printed menus, saving an estimated{' '}
+                        <strong>
+                          {adminConfig.printSavingsCurrency || 'KES'}{' '}
+                          {Math.round(20 * (Number(adminConfig.printCopiesPerUpdate) || 50) * (Number(adminConfig.printCostPerCopy) || 0)).toLocaleString()}
+                        </strong>
+                        .
+                      </p>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-200/80 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="email"
+                        value={testEmailTarget}
+                        onChange={(e) => setTestEmailTarget(e.target.value)}
+                        placeholder={`Test recipient (default: ${user?.email || 'your email'})`}
+                        className="flex-1 px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        disabled={testEmailLoading}
+                        onClick={sendTestReplacementEmail}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-colors whitespace-nowrap"
+                      >
+                        {testEmailLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                        Send Test Replacement Email
+                      </button>
+                    </div>
+                  </div>
                 </div>
                 )}
 
@@ -6065,6 +6709,14 @@ function AppContent() {
                             className="px-3 py-1.5 bg-slate-100 hover:bg-blue-600 hover:text-white rounded-lg text-[10px] font-bold text-slate-600 transition-all"
                           >
                             View
+                          </button>
+                          <button
+                            onClick={() => openVersionHistory(fb)}
+                            className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1"
+                            title="View & restore previous copies"
+                          >
+                            <History className="w-3 h-3" />
+                            Versions{Number(fb.version_count || 0) > 0 ? ` (${fb.version_count})` : ''}
                           </button>
                           <button 
                             onClick={() => openTransferModal(fb)}
@@ -6556,6 +7208,7 @@ function AppContent() {
           )}
         </AnimatePresence>
         {renderTransferModal()}
+        {renderVersionHistoryModal()}
         {renderConfirmModal()}
         </div>
       );
@@ -7682,6 +8335,7 @@ function AppContent() {
         </AnimatePresence>
         <ToastViewport />
         {renderTransferModal()}
+        {renderVersionHistoryModal()}
         {renderConfirmModal()}
         </div>
       );
@@ -8363,6 +9017,7 @@ function AppContent() {
         </AnimatePresence>
         <ToastViewport />
         {renderTransferModal()}
+        {renderVersionHistoryModal()}
         {renderConfirmModal()}
       </div>
     );

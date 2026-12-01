@@ -8,6 +8,7 @@ import { fileURLToPath } from "url";
 import sharp from "sharp";
 import bcrypt from "bcrypt";
 import dotenv from "dotenv";
+import nodemailer from "nodemailer";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, "config.json");
@@ -23,6 +24,11 @@ const PASSWORD_MIN_LENGTH = 8;
 const PASSWORD_SALT_ROUNDS = 12;
 const DEFAULT_SEAMLESS_QRCODE_URL = "https://app.seamlessqrcode.com";
 const DEFAULT_SSO_WEBSITE_ID = "flipbook";
+const VERSIONS_DIR_NAME = "_versions";
+const DEFAULT_MAX_VERSIONS_PER_FLIPBOOK = 10;
+const DEFAULT_PRINT_SAVINGS_CURRENCY = "KES";
+const DEFAULT_PRINT_COPIES_PER_UPDATE = 50;
+const DEFAULT_PRINT_COST_PER_COPY = 150;
 const PLAN_FLIPBOOK_LIMITS: Record<string, number> = {
   basic: 2,
   standard: 6,
@@ -643,11 +649,469 @@ function replaceDirectoryContents(sourceDir: string, targetDir: string) {
   }
 
   for (const file of fs.readdirSync(targetDir)) {
+    if (file === VERSIONS_DIR_NAME) continue;
     fs.rmSync(path.join(targetDir, file), { recursive: true, force: true });
   }
 
   for (const file of fs.readdirSync(sourceDir)) {
+    if (file === VERSIONS_DIR_NAME) continue;
     fs.renameSync(path.join(sourceDir, file), path.join(targetDir, file));
+  }
+}
+
+function copyLiveDirectoryFiles(sourceDir: string, destDir: string) {
+  fs.mkdirSync(destDir, { recursive: true });
+  if (!fs.existsSync(sourceDir)) return;
+  for (const entry of fs.readdirSync(sourceDir)) {
+    if (entry === VERSIONS_DIR_NAME) continue;
+    const srcPath = path.join(sourceDir, entry);
+    const dstPath = path.join(destDir, entry);
+    const stat = fs.statSync(srcPath);
+    if (stat.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function resolveVersionDirectory(bookDir: string, storageSubpath: string): string | null {
+  if (!storageSubpath || typeof storageSubpath !== "string") return null;
+  const resolvedBookDir = path.resolve(bookDir);
+  const versionsRoot = path.resolve(path.join(resolvedBookDir, VERSIONS_DIR_NAME));
+  const resolvedTarget = path.resolve(path.join(resolvedBookDir, storageSubpath));
+  if (!resolvedTarget.startsWith(versionsRoot + path.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+function getCacheVersionToken(value: unknown): string {
+  if (!value) return "";
+  const ts = new Date(value as string | number | Date).getTime();
+  return Number.isFinite(ts) ? String(ts) : "";
+}
+
+function getMaxVersionsPerFlipbook(config: any): number {
+  const raw = config?.maxVersionsPerFlipbook;
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_MAX_VERSIONS_PER_FLIPBOOK;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_MAX_VERSIONS_PER_FLIPBOOK;
+  return Math.floor(parsed);
+}
+
+async function archiveCurrentFlipbookVersion(
+  db: mysql.Pool,
+  config: any,
+  flipbookRow: any,
+  options: { changeNote?: string; createdByUserId?: number | null } = {}
+): Promise<{ id: number; versionNumber: number; storageSubpath: string } | null> {
+  if (!config?.storagePath || !flipbookRow?.id) return null;
+
+  const flipbookId = String(flipbookRow.id);
+  const bookDir = path.join(config.storagePath, flipbookId);
+  const [maxRows]: any = await db.execute(
+    "SELECT COALESCE(MAX(version_number), 0) AS max_version FROM flipbook_versions WHERE flipbook_id = ?",
+    [flipbookId]
+  );
+  const versionNumber = Number(maxRows?.[0]?.max_version || 0) + 1;
+  const folderName = `v-${versionNumber}-${Date.now()}`;
+  const storageSubpath = `${VERSIONS_DIR_NAME}/${folderName}`;
+  const versionDir = resolveVersionDirectory(bookDir, storageSubpath);
+  if (!versionDir) return null;
+
+  copyLiveDirectoryFiles(bookDir, versionDir);
+
+  let pageCount = 0;
+  try {
+    const parsedPages = JSON.parse(flipbookRow.pages_json || "[]");
+    pageCount = Array.isArray(parsedPages) ? parsedPages.length : 0;
+  } catch {
+    pageCount = 0;
+  }
+
+  const [insertResult]: any = await db.execute(
+    `INSERT INTO flipbook_versions
+      (flipbook_id, version_number, name, page_count, storage_subpath, pages_json, settings_json, overlays_json, texts_json, ocr_json, text_edits_json, change_note, created_by_user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      flipbookId,
+      versionNumber,
+      flipbookRow.name || "Untitled Flipbook",
+      pageCount,
+      storageSubpath,
+      flipbookRow.pages_json || "[]",
+      flipbookRow.settings_json || "{}",
+      flipbookRow.overlays_json || "[]",
+      flipbookRow.texts_json || "[]",
+      flipbookRow.ocr_json || "[]",
+      flipbookRow.text_edits_json || "[]",
+      options.changeNote || "Previous copy before replacement",
+      options.createdByUserId || null
+    ]
+  );
+
+  // Enforce retention limit if > 0
+  const maxVersions = getMaxVersionsPerFlipbook(config);
+  if (maxVersions > 0) {
+    const [oldVersions]: any = await db.execute(
+      `SELECT id, storage_subpath
+       FROM flipbook_versions
+       WHERE flipbook_id = ?
+       ORDER BY version_number DESC
+       LIMIT 1000 OFFSET ${maxVersions}`,
+      [flipbookId]
+    );
+    for (const oldVer of oldVersions || []) {
+      try {
+        const oldDir = resolveVersionDirectory(bookDir, oldVer.storage_subpath);
+        if (oldDir && fs.existsSync(oldDir)) {
+          fs.rmSync(oldDir, { recursive: true, force: true });
+        }
+        await db.execute("DELETE FROM flipbook_versions WHERE id = ?", [oldVer.id]);
+      } catch (pruneErr) {
+        console.warn(`[Versions] Failed to prune old version ${oldVer.id}:`, pruneErr);
+      }
+    }
+  }
+
+  return {
+    id: Number(insertResult?.insertId || 0),
+    versionNumber,
+    storageSubpath
+  };
+}
+
+function getPrintSavingsSettings(config: any) {
+  const currency = getConfigString(config, "printSavingsCurrency", DEFAULT_PRINT_SAVINGS_CURRENCY).trim().toUpperCase() || DEFAULT_PRINT_SAVINGS_CURRENCY;
+  const rawCopies = Number(config?.printCopiesPerUpdate);
+  const copiesPerUpdate = Number.isFinite(rawCopies) && rawCopies > 0 ? Math.floor(rawCopies) : DEFAULT_PRINT_COPIES_PER_UPDATE;
+  const rawCost = Number(config?.printCostPerCopy);
+  const costPerCopy = Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : DEFAULT_PRINT_COST_PER_COPY;
+  return {
+    currency,
+    copiesPerUpdate,
+    costPerCopy
+  };
+}
+
+function getSmtpSettings(config: any) {
+  const host = (getConfigString(config, "smtpHost") || process.env.SMTP_HOST || "").trim();
+  const rawPort = config?.smtpPort ?? process.env.SMTP_PORT;
+  const port = Number.isFinite(Number(rawPort)) && Number(rawPort) > 0 ? Number(rawPort) : 587;
+  const secure = config?.smtpSecure !== undefined
+    ? normalizeBooleanFlag(config.smtpSecure)
+    : port === 465;
+  const user = (getConfigString(config, "smtpUser") || process.env.SMTP_USER || "").trim();
+  const pass = (getConfigString(config, "smtpPass") || process.env.SMTP_PASS || "").trim();
+  const fromName = (getConfigString(config, "smtpFromName") || process.env.SMTP_FROM_NAME || "Seamless Flipbook").trim();
+  const fromEmail = (getConfigString(config, "smtpFromEmail") || process.env.SMTP_FROM_EMAIL || user).trim();
+  const enabled = config?.smtpEnabled !== undefined
+    ? normalizeBooleanFlag(config.smtpEnabled)
+    : Boolean(host && fromEmail);
+  const replacementEmailEnabled = config?.replacementEmailEnabled !== undefined
+    ? normalizeBooleanFlag(config.replacementEmailEnabled)
+    : true;
+
+  return {
+    enabled,
+    replacementEmailEnabled,
+    host,
+    port,
+    secure,
+    user,
+    pass,
+    fromName,
+    fromEmail
+  };
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatMoneyAmount(amount: number, currency: string): string {
+  const rounded = Math.round(amount);
+  return `${currency} ${rounded.toLocaleString("en-US")}`;
+}
+
+function buildReplacementAnalysisEmail(params: {
+  recipientName: string;
+  flipbookId: string;
+  flipbookName: string;
+  newPageCount: number;
+  flipbookReplacementCount: number;
+  accountTotalReplacements: number;
+  accountTotalFlipbooks: number;
+  accountTotalViews: number;
+  replacementsThisMonth: number;
+  archivedVersionNumber?: number | null;
+  liveUrl: string;
+  currency: string;
+  copiesPerUpdate: number;
+  costPerCopy: number;
+  isTest?: boolean;
+}) {
+  const {
+    recipientName,
+    flipbookName,
+    newPageCount,
+    flipbookReplacementCount,
+    accountTotalReplacements,
+    accountTotalFlipbooks,
+    accountTotalViews,
+    replacementsThisMonth,
+    archivedVersionNumber,
+    liveUrl,
+    currency,
+    copiesPerUpdate,
+    costPerCopy,
+    isTest
+  } = params;
+
+  const totalCopiesAvoided = accountTotalReplacements * copiesPerUpdate;
+  const totalCostSaved = totalCopiesAvoided * costPerCopy;
+  const thisUpdateCostSaved = copiesPerUpdate * costPerCopy;
+  const formattedTotalSaved = formatMoneyAmount(totalCostSaved, currency);
+  const formattedThisUpdateSaved = formatMoneyAmount(thisUpdateCostSaved, currency);
+  const safeName = escapeHtml(recipientName || "there");
+  const safeFlipbookName = escapeHtml(flipbookName || "Your Flipbook");
+  const safeLiveUrl = escapeHtml(liveUrl);
+
+  const subject = `${isTest ? "[Test] " : ""}Flipbook Replaced: "${flipbookName}" — ${accountTotalReplacements} Digital Replacement${accountTotalReplacements === 1 ? "" : "s"} & Printing Savings`;
+
+  const html = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+</head>
+<body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;padding:28px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td style="background:linear-gradient(135deg,#0f172a,#1e293b);padding:26px 28px;color:#ffffff;">
+              <p style="margin:0 0 6px 0;font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:#38bdf8;font-weight:700;">
+                ${isTest ? "Test Replacement Report" : "Flipbook Replacement Confirmation"}
+              </p>
+              <h1 style="margin:0;font-size:22px;line-height:1.3;font-weight:700;color:#ffffff;">
+                You replaced "${safeFlipbookName}"
+              </h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:26px 28px;">
+              <p style="margin:0 0 14px 0;font-size:15px;line-height:1.6;color:#334155;">
+                Hi ${safeName},
+              </p>
+              <p style="margin:0 0 18px 0;font-size:15px;line-height:1.6;color:#334155;">
+                Your flipbook <strong>${safeFlipbookName}</strong>${newPageCount > 0 ? ` (${newPageCount} ${newPageCount === 1 ? "page" : "pages"})` : ""} has been updated live. Your existing QR code and share link now point directly to the new version—no reprinting required.
+              </p>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:12px;margin:0 0 20px 0;">
+                <tr>
+                  <td style="padding:18px 20px;">
+                    <p style="margin:0 0 6px 0;font-size:12px;letter-spacing:1px;text-transform:uppercase;color:#15803d;font-weight:700;">
+                      Account Replacement &amp; Printing Savings Analysis
+                    </p>
+                    <p style="margin:0;font-size:14px;line-height:1.6;color:#14532d;">
+                      You have now replaced flipbooks/menus <strong>${accountTotalReplacements} ${accountTotalReplacements === 1 ? "time" : "times"}</strong> across your account${flipbookReplacementCount > 0 ? ` (including <strong>${flipbookReplacementCount} ${flipbookReplacementCount === 1 ? "time" : "times"}</strong> on <em>${safeFlipbookName}</em>)` : ""}.
+                      If these updates had been printed instead (estimated at ${copiesPerUpdate.toLocaleString("en-US")} copies per update at ${formatMoneyAmount(costPerCopy, currency)}/copy), you have avoided printing roughly <strong>${totalCopiesAvoided.toLocaleString("en-US")} copies</strong> and saved an estimated <strong>${formattedTotalSaved}</strong> in printing expenses—saving about <strong>${formattedThisUpdateSaved}</strong> from today's update alone!
+                    </p>
+                  </td>
+                </tr>
+              </table>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 22px 0;">
+                <tr>
+                  <td width="50%" style="padding:0 6px 10px 0;">
+                    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;">
+                      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.8px;color:#64748b;font-weight:600;">Total Account Replacements</div>
+                      <div style="font-size:22px;font-weight:800;color:#0f172a;margin-top:4px;">${accountTotalReplacements.toLocaleString("en-US")}</div>
+                      <div style="font-size:11px;color:#64748b;margin-top:2px;">${replacementsThisMonth} in the last 30 days</div>
+                    </div>
+                  </td>
+                  <td width="50%" style="padding:0 0 10px 6px;">
+                    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;">
+                      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.8px;color:#64748b;font-weight:600;">Estimated Print Savings</div>
+                      <div style="font-size:22px;font-weight:800;color:#15803d;margin-top:4px;">${formattedTotalSaved}</div>
+                      <div style="font-size:11px;color:#64748b;margin-top:2px;">~${totalCopiesAvoided.toLocaleString("en-US")} printed copies avoided</div>
+                    </div>
+                  </td>
+                </tr>
+                <tr>
+                  <td width="50%" style="padding:0 6px 0 0;">
+                    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;">
+                      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.8px;color:#64748b;font-weight:600;">Active Flipbooks</div>
+                      <div style="font-size:18px;font-weight:700;color:#0f172a;margin-top:4px;">${accountTotalFlipbooks.toLocaleString("en-US")}</div>
+                    </div>
+                  </td>
+                  <td width="50%" style="padding:0 0 0 6px;">
+                    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;">
+                      <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.8px;color:#64748b;font-weight:600;">Total Digital Views</div>
+                      <div style="font-size:18px;font-weight:700;color:#0f172a;margin-top:4px;">${accountTotalViews.toLocaleString("en-US")}</div>
+                    </div>
+                  </td>
+                </tr>
+              </table>
+
+              ${archivedVersionNumber ? `
+              <p style="margin:0 0 22px 0;font-size:13px;line-height:1.5;color:#475569;background:#f1f5f9;border-radius:10px;padding:12px 14px;">
+                <strong>Previous copy saved:</strong> Your previous version was automatically backed up as <strong>Version #${archivedVersionNumber}</strong> in Version History. You can switch back to it anytime from your dashboard.
+              </p>
+              ` : ""}
+
+              <table role="presentation" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td style="border-radius:10px;background:#2563eb;">
+                    <a href="${safeLiveUrl}" style="display:inline-block;padding:12px 22px;font-size:14px;font-weight:700;color:#ffffff;text-decoration:none;">
+                      View Live Flipbook
+                    </a>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 28px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
+              Savings estimates are based on ${copiesPerUpdate.toLocaleString("en-US")} printed copies per update at ${formatMoneyAmount(costPerCopy, currency)} per copy.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`.trim();
+
+  const text = [
+    `Hi ${recipientName || "there"},`,
+    ``,
+    `You have just replaced "${flipbookName}"${newPageCount > 0 ? ` (${newPageCount} pages)` : ""}. Your existing QR code and share link updated automatically.`,
+    ``,
+    `Account Replacement & Printing Savings Analysis:`,
+    `- This flipbook replaced: ${flipbookReplacementCount} time(s)`,
+    `- Total replacements across your account: ${accountTotalReplacements} time(s) (${replacementsThisMonth} in the last 30 days)`,
+    `- Estimated printed copies avoided: ~${totalCopiesAvoided.toLocaleString("en-US")} copies`,
+    `- Estimated printing cost saved: ${formattedTotalSaved} (~${formattedThisUpdateSaved} saved from this update alone)`,
+    `- Active flipbooks: ${accountTotalFlipbooks} | Total digital views: ${accountTotalViews.toLocaleString("en-US")}`,
+    archivedVersionNumber ? `- Previous copy saved: Version #${archivedVersionNumber} is backed up in Version History so you can restore it anytime.` : "",
+    ``,
+    `View live flipbook: ${liveUrl}`
+  ].filter(Boolean).join("\n");
+
+  return { subject, html, text };
+}
+
+async function sendReplacementAnalysisEmail(
+  db: mysql.Pool,
+  config: any,
+  params: {
+    flipbookId: string;
+    flipbookName: string;
+    ownerId: number;
+    ownerEmail?: string | null;
+    ownerName?: string | null;
+    newPageCount: number;
+    archivedVersionNumber?: number | null;
+    baseUrl: string;
+  }
+) {
+  const smtp = getSmtpSettings(config);
+  if (!smtp.enabled || !smtp.replacementEmailEnabled || !smtp.host || !smtp.fromEmail) {
+    return { skipped: true, reason: "SMTP or replacement emails disabled" };
+  }
+
+  const recipientEmail = (params.ownerEmail || "").trim();
+  if (!recipientEmail || !recipientEmail.includes("@")) {
+    return { skipped: true, reason: "Missing recipient email" };
+  }
+
+  try {
+    const [accountStatsRows]: any = await db.execute(
+      `SELECT
+        COUNT(*) AS total_flipbooks,
+        COALESCE(SUM(replacement_count), 0) AS total_replacements,
+        COALESCE(SUM(view_count), 0) AS total_views
+       FROM flipbooks
+       WHERE user_id = ?`,
+      [params.ownerId]
+    );
+    const [bookRows]: any = await db.execute(
+      "SELECT COALESCE(replacement_count, 0) AS replacement_count FROM flipbooks WHERE id = ?",
+      [params.flipbookId]
+    );
+    const [monthRows]: any = await db.execute(
+      `SELECT COUNT(*) AS count
+       FROM flipbook_replacement_events r
+       JOIN flipbooks f ON f.id = r.flipbook_id
+       WHERE f.user_id = ? AND r.replaced_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
+      [params.ownerId]
+    );
+
+    const savings = getPrintSavingsSettings(config);
+    const flipbookReplacementCount = Math.max(1, Number(bookRows?.[0]?.replacement_count || 1));
+    const accountTotalReplacements = Math.max(flipbookReplacementCount, Number(accountStatsRows?.[0]?.total_replacements || flipbookReplacementCount));
+    const accountTotalFlipbooks = Math.max(1, Number(accountStatsRows?.[0]?.total_flipbooks || 1));
+    const accountTotalViews = Number(accountStatsRows?.[0]?.total_views || 0);
+    const replacementsThisMonth = Math.max(1, Number(monthRows?.[0]?.count || 1));
+    const liveUrl = `${params.baseUrl.replace(/\/+$/, "")}/v/${params.flipbookId}`;
+
+    const emailContent = buildReplacementAnalysisEmail({
+      recipientName: params.ownerName || recipientEmail.split("@")[0],
+      flipbookId: params.flipbookId,
+      flipbookName: params.flipbookName,
+      newPageCount: params.newPageCount,
+      flipbookReplacementCount,
+      accountTotalReplacements,
+      accountTotalFlipbooks,
+      accountTotalViews,
+      replacementsThisMonth,
+      archivedVersionNumber: params.archivedVersionNumber,
+      liveUrl,
+      currency: savings.currency,
+      copiesPerUpdate: savings.copiesPerUpdate,
+      costPerCopy: savings.costPerCopy
+    });
+
+    const transporter = nodemailer.createTransport({
+      host: smtp.host,
+      port: smtp.port,
+      secure: smtp.secure,
+      auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined
+    });
+
+    await transporter.sendMail({
+      from: smtp.fromName ? `"${smtp.fromName.replace(/"/g, "")}" <${smtp.fromEmail}>` : smtp.fromEmail,
+      to: recipientEmail,
+      subject: emailContent.subject,
+      text: emailContent.text,
+      html: emailContent.html
+    });
+
+    await db.execute(
+      `INSERT INTO flipbook_email_logs (flipbook_id, user_id, recipient_email, subject, status)
+       VALUES (?, ?, ?, ?, 'sent')`,
+      [params.flipbookId, params.ownerId, recipientEmail, emailContent.subject]
+    ).catch(() => {});
+
+    console.log(`[Email] Replacement analysis email sent to ${recipientEmail} for flipbook ${params.flipbookId}`);
+    return { sent: true };
+  } catch (err: any) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.warn(`[Email] Failed to send replacement analysis email to ${recipientEmail}:`, errMsg);
+    await db.execute(
+      `INSERT INTO flipbook_email_logs (flipbook_id, user_id, recipient_email, subject, status, error_message)
+       VALUES (?, ?, ?, ?, 'failed', ?)`,
+      [params.flipbookId, params.ownerId, recipientEmail, `Flipbook Replaced: ${params.flipbookName}`, errMsg]
+    ).catch(() => {});
+    return { sent: false, error: errMsg };
   }
 }
 
@@ -1480,6 +1944,45 @@ async function initDatabase(connection: mysql.Pool) {
   `);
 
   await connection.execute(`
+    CREATE TABLE IF NOT EXISTS flipbook_versions (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      flipbook_id VARCHAR(255) NOT NULL,
+      version_number INT NOT NULL,
+      name VARCHAR(255),
+      page_count INT DEFAULT 0,
+      storage_subpath VARCHAR(255) NOT NULL,
+      pages_json LONGTEXT,
+      settings_json LONGTEXT,
+      overlays_json LONGTEXT,
+      texts_json LONGTEXT,
+      ocr_json LONGTEXT,
+      text_edits_json LONGTEXT,
+      change_note VARCHAR(255) NULL,
+      created_by_user_id INT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_flipbook_versions_lookup (flipbook_id, version_number DESC),
+      INDEX idx_flipbook_versions_created_at (flipbook_id, created_at DESC),
+      CONSTRAINT fk_flipbook_versions_flipbook
+        FOREIGN KEY (flipbook_id) REFERENCES flipbooks(id)
+        ON DELETE CASCADE
+    )
+  `);
+
+  await connection.execute(`
+    CREATE TABLE IF NOT EXISTS flipbook_email_logs (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      flipbook_id VARCHAR(255) NULL,
+      user_id INT NULL,
+      recipient_email VARCHAR(255) NOT NULL,
+      subject VARCHAR(255) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      error_message TEXT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_flipbook_email_logs_user (user_id, created_at DESC)
+    )
+  `);
+
+  await connection.execute(`
     CREATE TABLE IF NOT EXISTS admin_notifications (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       type VARCHAR(20) DEFAULT 'info',
@@ -2145,6 +2648,8 @@ async function startServer() {
     if (!config) {
       return res.status(500).json({ error: "Config not found" });
     }
+    const smtp = getSmtpSettings(config);
+    const savings = getPrintSavingsSettings(config);
     res.json({
       ssoEnabled: Boolean(config.ssoEnabled),
       ssoSwitchLinksEnabled: Boolean(config.ssoSwitchLinksEnabled),
@@ -2160,7 +2665,21 @@ async function startServer() {
       nvidiaOcrEndpoint: getConfigString(config, "nvidiaOcrEndpoint", NVIDIA_OCR_DEFAULT_ENDPOINT),
       nvidiaOcrModel: getConfigString(config, "nvidiaOcrModel", NVIDIA_OCR_DEFAULT_MODEL),
       nvidiaOcrApiKeySet: Boolean(getConfigString(config, "nvidiaOcrApiKey").trim() || process.env.NVIDIA_OCR_API_KEY || process.env.NVIDIA_API_KEY),
-      nvidiaOcrApiKeyMasked: maskSecret(getConfigString(config, "nvidiaOcrApiKey"))
+      nvidiaOcrApiKeyMasked: maskSecret(getConfigString(config, "nvidiaOcrApiKey")),
+      maxVersionsPerFlipbook: getMaxVersionsPerFlipbook(config),
+      smtpEnabled: smtp.enabled,
+      replacementEmailEnabled: smtp.replacementEmailEnabled,
+      smtpHost: smtp.host,
+      smtpPort: smtp.port,
+      smtpSecure: smtp.secure,
+      smtpUser: smtp.user,
+      smtpPassSet: Boolean(getConfigString(config, "smtpPass").trim() || process.env.SMTP_PASS),
+      smtpPassMasked: maskSecret(getConfigString(config, "smtpPass") || process.env.SMTP_PASS),
+      smtpFromName: smtp.fromName,
+      smtpFromEmail: smtp.fromEmail,
+      printSavingsCurrency: savings.currency,
+      printCopiesPerUpdate: savings.copiesPerUpdate,
+      printCostPerCopy: savings.costPerCopy
     });
   });
 
@@ -2180,6 +2699,20 @@ async function startServer() {
       nvidiaOcrModel,
       nvidiaOcrApiKey,
       clearNvidiaOcrApiKey,
+      maxVersionsPerFlipbook,
+      smtpEnabled,
+      replacementEmailEnabled,
+      smtpHost,
+      smtpPort,
+      smtpSecure,
+      smtpUser,
+      smtpPass,
+      clearSmtpPass,
+      smtpFromName,
+      smtpFromEmail,
+      printSavingsCurrency,
+      printCopiesPerUpdate,
+      printCostPerCopy,
       actorUserId
     } = req.body;
     const db = await getPool();
@@ -2206,9 +2739,108 @@ async function startServer() {
     if (typeof nvidiaOcrEndpoint === "string" && nvidiaOcrEndpoint.trim()) config.nvidiaOcrEndpoint = nvidiaOcrEndpoint.trim();
     if (typeof nvidiaOcrModel === "string" && nvidiaOcrModel.trim()) config.nvidiaOcrModel = nvidiaOcrModel.trim();
     applySecretUpdate(config, "nvidiaOcrApiKey", nvidiaOcrApiKey, clearNvidiaOcrApiKey);
+
+    if (maxVersionsPerFlipbook !== undefined && maxVersionsPerFlipbook !== "") {
+      const parsedMax = Number(maxVersionsPerFlipbook);
+      if (Number.isFinite(parsedMax) && parsedMax >= 0) {
+        config.maxVersionsPerFlipbook = Math.floor(parsedMax);
+      }
+    }
+    if (smtpEnabled !== undefined) config.smtpEnabled = normalizeBooleanFlag(smtpEnabled);
+    if (replacementEmailEnabled !== undefined) config.replacementEmailEnabled = normalizeBooleanFlag(replacementEmailEnabled);
+    if (typeof smtpHost === "string") config.smtpHost = smtpHost.trim();
+    if (smtpPort !== undefined && smtpPort !== "") {
+      const parsedPort = Number(smtpPort);
+      if (Number.isFinite(parsedPort) && parsedPort > 0) config.smtpPort = Math.floor(parsedPort);
+    }
+    if (smtpSecure !== undefined) config.smtpSecure = normalizeBooleanFlag(smtpSecure);
+    if (typeof smtpUser === "string") config.smtpUser = smtpUser.trim();
+    applySecretUpdate(config, "smtpPass", smtpPass, clearSmtpPass);
+    if (typeof smtpFromName === "string") config.smtpFromName = smtpFromName.trim();
+    if (typeof smtpFromEmail === "string") config.smtpFromEmail = smtpFromEmail.trim();
+    if (typeof printSavingsCurrency === "string" && printSavingsCurrency.trim()) {
+      config.printSavingsCurrency = printSavingsCurrency.trim().toUpperCase().slice(0, 10);
+    }
+    if (printCopiesPerUpdate !== undefined && printCopiesPerUpdate !== "") {
+      const parsedCopies = Number(printCopiesPerUpdate);
+      if (Number.isFinite(parsedCopies) && parsedCopies > 0) config.printCopiesPerUpdate = Math.floor(parsedCopies);
+    }
+    if (printCostPerCopy !== undefined && printCostPerCopy !== "") {
+      const parsedCost = Number(printCostPerCopy);
+      if (Number.isFinite(parsedCost) && parsedCost >= 0) config.printCostPerCopy = parsedCost;
+    }
+
     googleFontsCache = null;
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
     res.json({ success: true });
+  });
+
+  app.post("/api/admin/test-email", requireAdminApiKey, async (req, res) => {
+    const { actorUserId, toEmail } = req.body || {};
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const actorUser = await getActorUser(db, actorUserId);
+    if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+      return res.status(403).json({ error: "Only an active admin can send a test email" });
+    }
+
+    const config = loadConfig();
+    if (!config) return res.status(500).json({ error: "Config not found" });
+
+    const smtp = getSmtpSettings(config);
+    if (!smtp.host || !smtp.fromEmail) {
+      return res.status(400).json({ error: "Please save your SMTP Host and From Email before sending a test email." });
+    }
+
+    const recipient = (typeof toEmail === "string" && toEmail.trim() ? toEmail.trim() : actorUser.email || "").trim();
+    if (!recipient || !recipient.includes("@")) {
+      return res.status(400).json({ error: "A valid recipient email is required" });
+    }
+
+    try {
+      const savings = getPrintSavingsSettings(config);
+      const protocol = (req.headers["x-forwarded-proto"] as string) || req.protocol || "https";
+      const host = req.get("host") || "localhost:3000";
+      const baseUrl = `${protocol}://${host}`;
+      const sample = buildReplacementAnalysisEmail({
+        recipientName: actorUser.email.split("@")[0],
+        flipbookId: "sample-menu",
+        flipbookName: "Food Menu",
+        newPageCount: 8,
+        flipbookReplacementCount: 6,
+        accountTotalReplacements: 20,
+        accountTotalFlipbooks: 3,
+        accountTotalViews: 1480,
+        replacementsThisMonth: 5,
+        archivedVersionNumber: 5,
+        liveUrl: `${baseUrl}/`,
+        currency: savings.currency,
+        copiesPerUpdate: savings.copiesPerUpdate,
+        costPerCopy: savings.costPerCopy,
+        isTest: true
+      });
+
+      const transporter = nodemailer.createTransport({
+        host: smtp.host,
+        port: smtp.port,
+        secure: smtp.secure,
+        auth: smtp.user ? { user: smtp.user, pass: smtp.pass } : undefined
+      });
+
+      await transporter.sendMail({
+        from: smtp.fromName ? `"${smtp.fromName.replace(/"/g, "")}" <${smtp.fromEmail}>` : smtp.fromEmail,
+        to: recipient,
+        subject: sample.subject,
+        text: sample.text,
+        html: sample.html
+      });
+
+      res.json({ success: true, recipient });
+    } catch (err: any) {
+      const message = err instanceof Error ? err.message : "Failed to send test email";
+      res.status(500).json({ error: message });
+    }
   });
 
   app.get("/api/admin/stats", requireAdminApiKey, async (req, res) => {
@@ -2510,6 +3142,7 @@ async function startServer() {
           COALESCE(f.total_pages_viewed, 0) AS total_pages_viewed,
           COALESCE(f.completed_count, 0) AS completed_count,
           COALESCE(f.replacement_count, 0) AS replacement_count,
+          (SELECT COUNT(*) FROM flipbook_versions v WHERE v.flipbook_id = f.id) AS version_count,
           u.email as owner_email,
           u.name as owner_name,
           u.id as owner_id
@@ -3202,6 +3835,43 @@ async function startServer() {
   });
 
   // Flipbook Routes
+  app.get("/api/storage/:id/versions/:versionId/:page", async (req, res) => {
+    if (!fs.existsSync(CONFIG_PATH)) return res.status(404).json({ error: "Not configured" });
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const { id, versionId, page } = req.params;
+    const parsedVersionId = Number(versionId);
+    if (!Number.isInteger(parsedVersionId) || parsedVersionId <= 0) {
+      return res.status(400).send("Invalid version id");
+    }
+
+    try {
+      const [rows]: any = await db.execute(
+        "SELECT storage_subpath FROM flipbook_versions WHERE id = ? AND flipbook_id = ? LIMIT 1",
+        [parsedVersionId, id]
+      );
+      const versionRow = rows?.[0];
+      if (!versionRow) return res.status(404).send("Version not found");
+
+      const bookDir = path.join(config.storagePath, id);
+      const versionDir = resolveVersionDirectory(bookDir, versionRow.storage_subpath);
+      if (!versionDir) return res.status(404).send("Version directory not found");
+
+      const filePath = pickStoredPageFile(versionDir, page, req.query.w);
+      if (filePath) {
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        res.setHeader("Vary", "Accept");
+        res.sendFile(filePath);
+      } else {
+        res.status(404).send("Version page not found");
+      }
+    } catch (err) {
+      res.status(500).send("Failed to load version page");
+    }
+  });
+
   app.get("/api/storage/:id/:page", async (req, res) => {
     if (!fs.existsSync(CONFIG_PATH)) return res.status(404).json({ error: "Not configured" });
     const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
@@ -3352,6 +4022,8 @@ async function startServer() {
           f.total_view_time,
           f.total_pages_viewed,
           f.completed_count,
+          COALESCE(f.replacement_count, 0) AS replacement_count,
+          (SELECT COUNT(*) FROM flipbook_versions v WHERE v.flipbook_id = f.id) AS version_count,
           u.name AS owner_name,
           u.email AS owner_email
         FROM flipbooks f
@@ -3360,10 +4032,13 @@ async function startServer() {
         ORDER BY COALESCE(f.content_updated_at, f.created_at) DESC`,
         [uId]
       );
-      res.json(flipbooks.map((flipbook: any) => ({
-        ...flipbook,
-        thumbnailUrl: `/api/storage/${flipbook.id}/0?w=360`
-      })));
+      res.json(flipbooks.map((flipbook: any) => {
+        const versionToken = getCacheVersionToken(flipbook.updated_at);
+        return {
+          ...flipbook,
+          thumbnailUrl: `/api/storage/${flipbook.id}/0?w=360${versionToken ? `&v=${versionToken}` : ""}`
+        };
+      }));
     } catch (err) {
       console.error(`GET /api/flipbooks - Error:`, err);
       res.status(500).json({ error: "Failed to fetch flipbooks" });
@@ -3412,16 +4087,18 @@ async function startServer() {
           const bookDir = path.join(config.storagePath, req.params.id);
           scheduleStoredPageBackfill(req.params.id, bookDir, pagesMetadata, db);
         }
+        const versionToken = getCacheVersionToken(flipbook.content_updated_at || flipbook.updated_at || flipbook.created_at);
+        const versionSuffix = versionToken ? `&v=${versionToken}` : "";
         const pages = pagesMetadata.map((p: any, index: number) => {
           const variants = Array.isArray(p.variants) ? p.variants : [];
           const srcSet = variants
             .filter((variant: any) => variant?.width)
             .sort((a: any, b: any) => Number(a.width) - Number(b.width))
-            .map((variant: any) => `/api/storage/${req.params.id}/${index}?w=${variant.width} ${variant.width}w`)
+            .map((variant: any) => `/api/storage/${req.params.id}/${index}?w=${variant.width}${versionSuffix} ${variant.width}w`)
             .join(", ");
           const fallbackWidth = variants[variants.length - 1]?.width || p.width || 1440;
           return {
-            dataUrl: `/api/storage/${req.params.id}/${index}?w=${fallbackWidth}`,
+            dataUrl: `/api/storage/${req.params.id}/${index}?w=${fallbackWidth}${versionSuffix}`,
             srcSet,
             sizes: "(max-width: 768px) 96vw, (max-width: 1280px) 90vw, 1200px",
             width: p.width || null,
@@ -3662,6 +4339,223 @@ async function startServer() {
     }
   });
 
+  app.get("/api/flipbooks/:id/versions", async (req, res) => {
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [bookRows]: any = await db.execute(
+        `SELECT f.id, f.user_id, f.name, COALESCE(f.replacement_count, 0) AS replacement_count,
+                COALESCE(f.content_updated_at, f.created_at) AS updated_at, f.pages_json
+         FROM flipbooks f
+         WHERE f.id = ? LIMIT 1`,
+        [req.params.id]
+      );
+      const book = bookRows?.[0];
+      if (!book) return res.status(404).json({ error: "Flipbook not found" });
+
+      const [versionRows]: any = await db.execute(
+        `SELECT v.id, v.flipbook_id, v.version_number, v.name, v.page_count,
+                v.change_note, v.created_by_user_id, v.created_at,
+                u.email AS created_by_email, u.name AS created_by_name
+         FROM flipbook_versions v
+         LEFT JOIN users u ON u.id = v.created_by_user_id
+         WHERE v.flipbook_id = ?
+         ORDER BY v.version_number DESC`,
+        [req.params.id]
+      );
+
+      const [accountStatsRows]: any = await db.execute(
+        `SELECT COALESCE(SUM(replacement_count), 0) AS total_replacements
+         FROM flipbooks
+         WHERE user_id = ?`,
+        [book.user_id]
+      );
+
+      const config = loadConfig() || {};
+      const savings = getPrintSavingsSettings(config);
+      const accountTotalReplacements = Number(accountStatsRows?.[0]?.total_replacements || 0);
+      const estimatedCopiesAvoided = accountTotalReplacements * savings.copiesPerUpdate;
+      const estimatedCostSaved = estimatedCopiesAvoided * savings.costPerCopy;
+
+      let currentPageCount = 0;
+      try {
+        const parsed = JSON.parse(book.pages_json || "[]");
+        currentPageCount = Array.isArray(parsed) ? parsed.length : 0;
+      } catch {
+        currentPageCount = 0;
+      }
+
+      const currentVersionToken = getCacheVersionToken(book.updated_at);
+      res.json({
+        flipbook: {
+          id: book.id,
+          name: book.name,
+          pageCount: currentPageCount,
+          replacementCount: Number(book.replacement_count || 0),
+          updatedAt: book.updated_at,
+          thumbnailUrl: `/api/storage/${book.id}/0?w=360${currentVersionToken ? `&v=${currentVersionToken}` : ""}`
+        },
+        savingsSummary: {
+          accountTotalReplacements,
+          estimatedCopiesAvoided,
+          estimatedCostSaved,
+          currency: savings.currency,
+          copiesPerUpdate: savings.copiesPerUpdate,
+          costPerCopy: savings.costPerCopy
+        },
+        versions: (versionRows || []).map((v: any) => ({
+          id: v.id,
+          versionNumber: v.version_number,
+          name: v.name,
+          pageCount: Number(v.page_count || 0),
+          changeNote: v.change_note || "Previous copy",
+          createdAt: v.created_at,
+          createdByEmail: v.created_by_email || null,
+          createdByName: v.created_by_name || null,
+          thumbnailUrl: `/api/storage/${book.id}/versions/${v.id}/0?w=360`
+        }))
+      });
+    } catch (err) {
+      console.error(`GET /api/flipbooks/${req.params.id}/versions - Error:`, err);
+      res.status(500).json({ error: "Failed to load version history" });
+    }
+  });
+
+  app.post("/api/flipbooks/:id/versions/:versionId/restore", async (req, res) => {
+    const { userId } = req.body || {};
+    const config = loadConfig();
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+    if (!config?.storagePath) return res.status(500).json({ error: "Storage is not configured" });
+
+    const parsedVersionId = Number(req.params.versionId);
+    if (!Number.isInteger(parsedVersionId) || parsedVersionId <= 0) {
+      return res.status(400).json({ error: "Invalid version ID" });
+    }
+
+    try {
+      const [bookRows]: any = await db.execute(
+        `SELECT f.* FROM flipbooks f WHERE f.id = ? LIMIT 1`,
+        [req.params.id]
+      );
+      const existingFlipbook = bookRows?.[0];
+      if (!existingFlipbook) {
+        return res.status(404).json({ error: "Flipbook not found" });
+      }
+
+      const adminOverride = await isAuthorizedAdminOverride(req, db, config);
+      const isOwner = Number.isInteger(Number(userId)) && Number(userId) === Number(existingFlipbook.user_id);
+      if (!isOwner && !adminOverride) {
+        return res.status(403).json({ error: "Only the flipbook owner or an active admin can restore a previous version" });
+      }
+
+      const [versionRows]: any = await db.execute(
+        "SELECT * FROM flipbook_versions WHERE id = ? AND flipbook_id = ? LIMIT 1",
+        [parsedVersionId, req.params.id]
+      );
+      const targetVersion = versionRows?.[0];
+      if (!targetVersion) {
+        return res.status(404).json({ error: "Version not found" });
+      }
+
+      const bookDir = path.join(config.storagePath, req.params.id);
+      const versionDir = resolveVersionDirectory(bookDir, targetVersion.storage_subpath);
+      if (!versionDir || !fs.existsSync(versionDir)) {
+        return res.status(404).json({ error: "Archived version files are missing on disk" });
+      }
+
+      const actorId = Number.isInteger(Number(req.body?.actorUserId)) && Number(req.body?.actorUserId) > 0
+        ? Number(req.body.actorUserId)
+        : (Number.isInteger(Number(userId)) && Number(userId) > 0 ? Number(userId) : Number(existingFlipbook.user_id) || null);
+
+      // Save current live copy before restoring so user can always undo a restore
+      const backupVersion = await archiveCurrentFlipbookVersion(db, config, existingFlipbook, {
+        changeNote: `Auto-backup before restoring Version #${targetVersion.version_number}`,
+        createdByUserId: actorId
+      });
+
+      const tempDir = `${bookDir}.restore-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      fs.mkdirSync(tempDir, { recursive: true });
+      try {
+        copyLiveDirectoryFiles(versionDir, tempDir);
+        replaceDirectoryContents(tempDir, bookDir);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+
+      await db.execute(
+        `UPDATE flipbooks
+         SET name = ?, pages_json = ?, settings_json = ?, overlays_json = ?, texts_json = ?, ocr_json = ?, text_edits_json = ?, content_updated_at = NOW()
+         WHERE id = ?`,
+        [
+          targetVersion.name || existingFlipbook.name,
+          targetVersion.pages_json || existingFlipbook.pages_json,
+          targetVersion.settings_json || "{}",
+          targetVersion.overlays_json || "[]",
+          targetVersion.texts_json || "[]",
+          targetVersion.ocr_json || "[]",
+          targetVersion.text_edits_json || "[]",
+          req.params.id
+        ]
+      );
+
+      res.json({
+        success: true,
+        restoredVersionNumber: targetVersion.version_number,
+        backupVersionNumber: backupVersion?.versionNumber || null
+      });
+    } catch (err: any) {
+      console.error(`POST /api/flipbooks/${req.params.id}/versions/${req.params.versionId}/restore - Error:`, err);
+      res.status(500).json({ error: "Failed to restore version", detail: err?.message || "Unknown error" });
+    }
+  });
+
+  app.delete("/api/flipbooks/:id/versions/:versionId", async (req, res) => {
+    const config = loadConfig();
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const parsedVersionId = Number(req.params.versionId);
+    if (!Number.isInteger(parsedVersionId) || parsedVersionId <= 0) {
+      return res.status(400).json({ error: "Invalid version ID" });
+    }
+
+    try {
+      const [bookRows]: any = await db.execute("SELECT id, user_id FROM flipbooks WHERE id = ? LIMIT 1", [req.params.id]);
+      const existingFlipbook = bookRows?.[0];
+      if (!existingFlipbook) return res.status(404).json({ error: "Flipbook not found" });
+
+      const userId = req.body?.userId ?? req.query?.userId;
+      const adminOverride = await isAuthorizedAdminOverride(req, db, config);
+      const isOwner = Number.isInteger(Number(userId)) && Number(userId) === Number(existingFlipbook.user_id);
+      if (!isOwner && !adminOverride) {
+        return res.status(403).json({ error: "Not authorized to delete this version" });
+      }
+
+      const [versionRows]: any = await db.execute(
+        "SELECT id, storage_subpath FROM flipbook_versions WHERE id = ? AND flipbook_id = ? LIMIT 1",
+        [parsedVersionId, req.params.id]
+      );
+      const targetVersion = versionRows?.[0];
+      if (!targetVersion) return res.status(404).json({ error: "Version not found" });
+
+      if (config?.storagePath) {
+        const bookDir = path.join(config.storagePath, req.params.id);
+        const versionDir = resolveVersionDirectory(bookDir, targetVersion.storage_subpath);
+        if (versionDir && fs.existsSync(versionDir)) {
+          fs.rmSync(versionDir, { recursive: true, force: true });
+        }
+      }
+
+      await db.execute("DELETE FROM flipbook_versions WHERE id = ?", [parsedVersionId]);
+      res.json({ success: true });
+    } catch (err) {
+      console.error(`DELETE /api/flipbooks/${req.params.id}/versions/${req.params.versionId} - Error:`, err);
+      res.status(500).json({ error: "Failed to delete archived version" });
+    }
+  });
+
   app.put("/api/flipbooks/:id", async (req, res) => {
     const { userId, name, pages, settings, overlays, texts, ocr, textEdits } = req.body;
     const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
@@ -3670,8 +4564,10 @@ async function startServer() {
 
     try {
       const [existingRows]: any = await db.execute(
-        `SELECT f.id, f.user_id, f.text_edits_json,
-                u.role AS owner_role, u.auth_source, u.external_plan_name,
+        `SELECT f.id, f.user_id, f.name, f.pages_json, f.settings_json, f.overlays_json,
+                f.texts_json, f.ocr_json, f.text_edits_json, COALESCE(f.replacement_count, 0) AS replacement_count,
+                u.role AS owner_role, u.email AS owner_email, u.name AS owner_name,
+                u.auth_source, u.external_plan_name,
                 COALESCE(u.flipbooks_limit, u.max_flipbooks) AS flipbooks_limit,
                 u.edit_pdf_directly
          FROM flipbooks f
@@ -3704,14 +4600,31 @@ async function startServer() {
       const textEditActorId = Number.isInteger(Number(userId)) && Number(userId) > 0
         ? Number(userId)
         : Number(existingFlipbook.user_id) || null;
+      const versionCreatorId = Number.isInteger(Number(req.body?.actorUserId)) && Number(req.body?.actorUserId) > 0
+        ? Number(req.body.actorUserId)
+        : textEditActorId;
       const shouldUpdatePages =
         Array.isArray(pages) &&
         pages.length > 0 &&
         pages.every((page: any) => typeof page?.dataUrl === 'string' && page.dataUrl.startsWith('data:image/'));
 
-      // Update files if pages provided
+      let archivedVersionNumber: number | null = null;
+
+      // Update files if pages provided (PDF replacement)
       if (shouldUpdatePages) {
         const bookDir = path.join(config.storagePath, req.params.id);
+
+        // Archive previous copy before replacing files so user can roll back anytime
+        try {
+          const archived = await archiveCurrentFlipbookVersion(db, config, existingFlipbook, {
+            changeNote: "Previous copy before PDF replacement",
+            createdByUserId: versionCreatorId
+          });
+          archivedVersionNumber = archived?.versionNumber ?? null;
+        } catch (archiveErr) {
+          console.warn(`[Versions] Failed to archive previous copy for ${req.params.id}:`, archiveErr);
+        }
+
         const tempDir = `${bookDir}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         fs.mkdirSync(tempDir, { recursive: true });
 
@@ -3736,6 +4649,21 @@ async function startServer() {
         } catch (eventErr) {
           console.warn(`[Replacement] Failed to record replacement event for ${req.params.id}:`, eventErr);
         }
+
+        // Send replacement confirmation & printing savings analysis email asynchronously
+        const protocol = (req.headers["x-forwarded-proto"] as string) || req.protocol || "https";
+        const host = req.get("host") || "localhost:3000";
+        const baseUrl = process.env.APP_URL?.trim() || `${protocol}://${host}`;
+        void sendReplacementAnalysisEmail(db, config, {
+          flipbookId: req.params.id,
+          flipbookName: name || existingFlipbook.name || "Your Flipbook",
+          ownerId: Number(existingFlipbook.user_id),
+          ownerEmail: existingFlipbook.owner_email,
+          ownerName: existingFlipbook.owner_name,
+          newPageCount: pageData.length,
+          archivedVersionNumber,
+          baseUrl
+        });
       } else {
         await db.execute(
           "UPDATE flipbooks SET name = ?, settings_json = ?, overlays_json = ?, texts_json = ?, ocr_json = ?, text_edits_json = ?, content_updated_at = NOW() WHERE id = ?",
@@ -3745,7 +4673,7 @@ async function startServer() {
       if (textEditsChanged) {
         await recordTextEditSession(db, req.params.id, textEditActorId, textEdits || []);
       }
-      res.json({ success: true });
+      res.json({ success: true, archivedVersionNumber });
     } catch (err) {
       console.error(`PUT /api/flipbooks/${req.params.id} - Update failed:`, err);
       const message = err instanceof Error ? err.message : "Unknown update error";
