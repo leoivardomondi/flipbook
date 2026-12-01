@@ -379,6 +379,7 @@ type AppUser = {
   name?: string;
   role?: UserRole;
   impersonated?: boolean;
+  impersonatedByAdminId?: number | null;
   authSource?: string;
   ssoVerified?: boolean;
   localDev?: boolean;
@@ -433,7 +434,11 @@ const getUserFlipbookLimit = (account?: AppUser | null) => {
   const parsed = Number(rawLimit);
   return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : null;
 };
-const canUserEditPdfDirectly = (account?: AppUser | null) => account?.editPdfDirectly === true || Number(account?.editPdfDirectly) === 1;
+const canUserEditPdfDirectly = (account?: AppUser | null) =>
+  Boolean(account?.impersonated) ||
+  isAdminRole(account?.role) ||
+  account?.editPdfDirectly === true ||
+  Number(account?.editPdfDirectly) === 1;
 const isLocalDevelopmentHost = () => {
   if (typeof window === 'undefined') return false;
   return ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
@@ -909,7 +914,16 @@ function AppContent() {
       return null;
     }
   });
-  const [originalAdmin, setOriginalAdmin] = useState<AppUser | null>(null);
+  const [originalAdmin, setOriginalAdmin] = useState<AppUser | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const stored = window.sessionStorage.getItem('flipbook_original_admin');
+    if (!stored) return null;
+    try {
+      return JSON.parse(stored);
+    } catch {
+      return null;
+    }
+  });
   const [adminApiKey, setAdminApiKey] = useState<string | null>(null);
   const [adminStats, setAdminStats] = useState<{ totalUsers: number; totalFlipbooks: number; totalViews: number; totalPagesViewed: number; totalReplacements: number; totalTextEditSessions?: number } | null>(null);
   const [adminPresence, setAdminPresence] = useState<{ total: number; counts: Record<string, number>; windowSeconds?: number } | null>(null);
@@ -963,6 +977,10 @@ function AppContent() {
   const [ssoTestStatus, setSsoTestStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [ssoTestMessage, setSsoTestMessage] = useState('');
   const [adminFlipbookSearch, setAdminFlipbookSearch] = useState('');
+  const [adminFlipbookFilterBy, setAdminFlipbookFilterBy] = useState<'all' | 'name' | 'owner' | 'link'>('all');
+  const [adminFlipbookOwnerFilter, setAdminFlipbookOwnerFilter] = useState('all');
+  const [dashboardFlipbookSearch, setDashboardFlipbookSearch] = useState('');
+  const [dashboardFlipbookFilterBy, setDashboardFlipbookFilterBy] = useState<'all' | 'name' | 'owner' | 'link'>('all');
   const [adminUserSearch, setAdminUserSearch] = useState('');
   const [ssoRedirectLoading, setSsoRedirectLoading] = useState(false);
   const [ssoRedirectError, setSsoRedirectError] = useState('');
@@ -1300,16 +1318,138 @@ function AppContent() {
     typeof window !== 'undefined' &&
     ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
 
+  const getFlipbookShareLink = (flipbookId: string) => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    return `${origin}/v/${flipbookId}`;
+  };
+
+  const extractFlipbookIdFromLink = (rawValue: string): string | null => {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return null;
+
+    const normalizeCandidate = (value: string) => value.trim().replace(/^\/+|\/+$/g, '');
+
+    try {
+      const withProtocol = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+        ? trimmed
+        : trimmed.includes('.') && trimmed.includes('/v/')
+        ? `https://${trimmed}`
+        : null;
+      if (withProtocol) {
+        const parsed = new URL(withProtocol);
+        const segments = parsed.pathname.split('/').filter(Boolean);
+        if (segments.length === 2 && segments[0].toLowerCase() === 'v') {
+          return decodeURIComponent(segments[1]);
+        }
+        return null;
+      }
+    } catch {
+      // Fall through to path matching
+    }
+
+    const withoutQueryOrHash = trimmed.split(/[?#]/)[0];
+    const normalizedPath = normalizeCandidate(withoutQueryOrHash);
+    const pathSegments = normalizedPath.split('/').filter(Boolean);
+    if (pathSegments.length === 2 && pathSegments[0].toLowerCase() === 'v') {
+      try {
+        return decodeURIComponent(pathSegments[1]);
+      } catch {
+        return pathSegments[1];
+      }
+    }
+
+    return null;
+  };
+
+  const matchesFlipbookExactLink = (flipbook: any, rawQuery: string): boolean => {
+    const trimmed = rawQuery.trim();
+    if (!trimmed || !flipbook?.id) return false;
+    const flipbookId = String(flipbook.id).trim().toLowerCase();
+    const normalizedQuery = trimmed.replace(/\/+$/, '').toLowerCase();
+
+    const fullLink = getFlipbookShareLink(flipbook.id).replace(/\/+$/, '').toLowerCase();
+    if (normalizedQuery === fullLink) return true;
+
+    if (normalizedQuery === `/v/${flipbookId}` || normalizedQuery === `v/${flipbookId}`) return true;
+
+    const extractedId = extractFlipbookIdFromLink(trimmed);
+    if (extractedId && extractedId.toLowerCase() === flipbookId) return true;
+
+    if (normalizedQuery === flipbookId) return true;
+
+    return false;
+  };
+
+  const adminFlipbookOwners = useMemo(() => {
+    const ownersMap = new Map<string, { id: string; name: string; email: string; label: string }>();
+    allFlipbooks.forEach((fb) => {
+      const ownerKey = String(fb.owner_id ?? fb.owner_email ?? '').trim();
+      if (!ownerKey || ownersMap.has(ownerKey)) return;
+      const ownerName = (fb.owner_name || '').trim();
+      const ownerEmail = (fb.owner_email || '').trim();
+      const label = ownerName && ownerEmail
+        ? `${ownerName} (${ownerEmail})`
+        : ownerName || ownerEmail || `User #${ownerKey}`;
+      ownersMap.set(ownerKey, {
+        id: ownerKey,
+        name: ownerName,
+        email: ownerEmail,
+        label
+      });
+    });
+    return Array.from(ownersMap.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [allFlipbooks]);
+
   const filteredAdminFlipbooks = useMemo(() => {
-    const query = adminFlipbookSearch.trim().toLowerCase();
-    if (!query) return allFlipbooks;
-    return allFlipbooks.filter((flipbook) => (flipbook.name || '').toLowerCase().includes(query));
-  }, [adminFlipbookSearch, allFlipbooks]);
+    const rawQuery = adminFlipbookSearch.trim();
+    const query = rawQuery.toLowerCase();
+
+    return allFlipbooks.filter((flipbook) => {
+      if (adminFlipbookOwnerFilter !== 'all') {
+        const ownerKey = String(flipbook.owner_id ?? flipbook.owner_email ?? '').trim();
+        if (ownerKey !== adminFlipbookOwnerFilter) return false;
+      }
+
+      if (!query) return true;
+
+      const nameMatches = (flipbook.name || '').toLowerCase().includes(query);
+      const ownerNameMatches = (flipbook.owner_name || '').toLowerCase().includes(query);
+      const ownerEmailMatches = (flipbook.owner_email || '').toLowerCase().includes(query);
+      const exactLinkMatches = matchesFlipbookExactLink(flipbook, rawQuery);
+
+      if (adminFlipbookFilterBy === 'name') return nameMatches;
+      if (adminFlipbookFilterBy === 'owner') return ownerNameMatches || ownerEmailMatches;
+      if (adminFlipbookFilterBy === 'link') return exactLinkMatches;
+
+      return nameMatches || ownerNameMatches || ownerEmailMatches || exactLinkMatches;
+    });
+  }, [adminFlipbookSearch, adminFlipbookFilterBy, adminFlipbookOwnerFilter, allFlipbooks]);
+
+  const filteredDashboardFlipbooks = useMemo(() => {
+    const rawQuery = dashboardFlipbookSearch.trim();
+    const query = rawQuery.toLowerCase();
+    if (!query) return flipbooks;
+
+    return flipbooks.filter((flipbook) => {
+      const nameMatches = (flipbook.name || '').toLowerCase().includes(query);
+      const ownerName = (flipbook.owner_name || user?.name || '').toLowerCase();
+      const ownerEmail = (flipbook.owner_email || user?.email || '').toLowerCase();
+      const ownerMatches = ownerName.includes(query) || ownerEmail.includes(query);
+      const exactLinkMatches = matchesFlipbookExactLink(flipbook, rawQuery);
+
+      if (dashboardFlipbookFilterBy === 'name') return nameMatches;
+      if (dashboardFlipbookFilterBy === 'owner') return ownerMatches;
+      if (dashboardFlipbookFilterBy === 'link') return exactLinkMatches;
+
+      return nameMatches || ownerMatches || exactLinkMatches;
+    });
+  }, [dashboardFlipbookSearch, dashboardFlipbookFilterBy, flipbooks, user?.name, user?.email]);
 
   const filteredAdminUsers = useMemo(() => {
     const query = adminUserSearch.trim().toLowerCase();
     if (!query) return adminUsers;
     return adminUsers.filter((adminUser) =>
+      (adminUser.name || '').toLowerCase().includes(query) ||
       (adminUser.email || '').toLowerCase().includes(query) ||
       (adminUser.role || '').toLowerCase().includes(query) ||
       (adminUser.suspended_at ? 'suspended' : 'active').includes(query)
@@ -2044,21 +2184,43 @@ function AppContent() {
   const handleImpersonate = async (userId: number) => {
     try {
       // Keep the admin user in state for return path
+      const actingAdmin = isAdminRole(user?.role) && !user.impersonated ? user : originalAdmin;
       if (isAdminRole(user?.role) && !user.impersonated) {
         setOriginalAdmin(user);
+        try {
+          window.sessionStorage.setItem('flipbook_original_admin', JSON.stringify(user));
+        } catch {}
+      }
+
+      let currentApiKey = adminApiKey;
+      if (!currentApiKey) {
+        const keyRes = await fetch('/api/admin/api-key');
+        if (keyRes.ok) {
+          const keyData = await keyRes.json();
+          currentApiKey = keyData.apiKey || null;
+          if (currentApiKey) setAdminApiKey(currentApiKey);
+        }
       }
 
       const res = await fetch('/api/admin/impersonate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-app-api-key': adminApiKey || ''
+          'x-app-api-key': currentApiKey || ''
         },
-        body: JSON.stringify({ userId })
+        body: JSON.stringify({
+          userId,
+          actorUserId: actingAdmin?.id ?? null
+        })
       });
       if (res.ok) {
         const data = await res.json();
-        setUser({ ...data, impersonated: true });
+        setUser({
+          ...data,
+          impersonated: true,
+          impersonatedByAdminId: data.impersonatedByAdminId ?? actingAdmin?.id ?? null,
+          editPdfDirectly: true
+        });
         setView('dashboard');
         notify('success', `Now logged in as ${data.email}`);
       } else {
@@ -2072,6 +2234,9 @@ function AppContent() {
   };
 
   const handleStopImpersonation = () => {
+    try {
+      window.sessionStorage.removeItem('flipbook_original_admin');
+    } catch {}
     if (originalAdmin) {
       setUser({ ...originalAdmin, impersonated: false });
       setOriginalAdmin(null);
@@ -2387,8 +2552,24 @@ function AppContent() {
     try {
       const endpoint = isEdit ? `/api/flipbooks/${editingFlipbookId}` : '/api/flipbooks';
       const method = isEdit ? 'PUT' : 'POST';
+      const isAdminActing = Boolean(user.impersonated) || isAdminRole(user.role);
+      const actorUserId = user.impersonated
+        ? (originalAdmin?.id ?? user.impersonatedByAdminId ?? null)
+        : (isAdminRole(user.role) ? user.id : null);
 
-      const payload = {
+      let currentApiKey = adminApiKey;
+      if (isAdminActing && !currentApiKey) {
+        try {
+          const keyRes = await fetch('/api/admin/api-key');
+          if (keyRes.ok) {
+            const keyData = await keyRes.json();
+            currentApiKey = keyData.apiKey || null;
+            if (currentApiKey) setAdminApiKey(currentApiKey);
+          }
+        } catch {}
+      }
+
+      const payload: Record<string, any> = {
         userId: user.id,
         name: flipbookName,
         pages: pages,
@@ -2398,6 +2579,9 @@ function AppContent() {
         ocr: pages.map((page) => page.ocr?.length ? page.ocr : page.textBlocks || []),
         textEdits: creatorTextEdits
       };
+      if (actorUserId) {
+        payload.actorUserId = actorUserId;
+      }
 
       console.log("Stringifying payload...");
       setSaveProgressMessage('Packaging pages, settings, and interactive layers...');
@@ -2418,10 +2602,15 @@ function AppContent() {
       console.log(`Sending ${method} request to ${endpoint}...`);
       setSaveProgressMessage(isEdit ? 'Publishing your changes...' : 'Saving and publishing your flipbook...');
       const startTime = Date.now();
+
+      const requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (isAdminActing && currentApiKey) {
+        requestHeaders['x-app-api-key'] = currentApiKey;
+      }
       
       const res = await fetch(endpoint, {
         method: method,
-        headers: { 'Content-Type': 'application/json' },
+        headers: requestHeaders,
         body: body
       });
       
@@ -4306,7 +4495,12 @@ function AppContent() {
             <div className="flex items-center gap-2">
               <span className="text-[10px] sm:text-xs text-slate-500 truncate max-w-[100px] sm:max-w-none">{user?.email}</span>
               <button 
-                onClick={() => { setUser(null); setView('auth'); }}
+                onClick={() => {
+                  setOriginalAdmin(null);
+                  try { window.sessionStorage.removeItem('flipbook_original_admin'); } catch {}
+                  setUser(null);
+                  setView('auth');
+                }}
                 className="p-2 hover:bg-slate-100 rounded-lg text-slate-400 hover:text-red-500 transition-colors"
               >
                 <LogOut className="w-4 h-4" />
@@ -4399,8 +4593,65 @@ function AppContent() {
               </div>
             </div>
 
+            {flipbooks.length > 0 && (
+              <div className="mb-6 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 bg-white/80 border border-slate-200/80 rounded-2xl p-3 shadow-sm">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={dashboardFlipbookSearch}
+                    onChange={(e) => setDashboardFlipbookSearch(e.target.value)}
+                    placeholder={
+                      dashboardFlipbookFilterBy === 'link'
+                        ? 'Paste exact flipbook link (e.g. https://.../v/id)'
+                        : dashboardFlipbookFilterBy === 'owner'
+                        ? 'Filter by owner name or email'
+                        : dashboardFlipbookFilterBy === 'name'
+                        ? 'Search by flipbook name'
+                        : 'Search by flipbook name, owner name, or exact link...'
+                    }
+                    className="w-full pl-9 pr-8 py-2 text-sm bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400"
+                  />
+                  {dashboardFlipbookSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setDashboardFlipbookSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      title="Clear search"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={dashboardFlipbookFilterBy}
+                    onChange={(e) => setDashboardFlipbookFilterBy(e.target.value as 'all' | 'name' | 'owner' | 'link')}
+                    className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-xl text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400"
+                    aria-label="Filter flipbooks by"
+                  >
+                    <option value="all">All fields</option>
+                    <option value="name">Flipbook Name</option>
+                    <option value="owner">Owner Name</option>
+                    <option value="link">Exact Link</option>
+                  </select>
+                  {(dashboardFlipbookSearch || dashboardFlipbookFilterBy !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDashboardFlipbookSearch('');
+                        setDashboardFlipbookFilterBy('all');
+                      }}
+                      className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {flipbooks.map((fb) => (
+            {filteredDashboardFlipbooks.map((fb) => (
               <motion.div 
                 key={fb.id}
                 initial={{ opacity: 0, scale: 0.95 }}
@@ -4532,6 +4783,21 @@ function AppContent() {
             {flipbooks.length === 0 && (
               <div className="col-span-full py-20 text-center border-2 border-dashed border-slate-200 rounded-3xl bg-white/50">
                 <p className="text-slate-500">No flipbooks yet. Create your first one!</p>
+              </div>
+            )}
+            {flipbooks.length > 0 && filteredDashboardFlipbooks.length === 0 && (
+              <div className="col-span-full py-16 text-center border-2 border-dashed border-slate-200 rounded-3xl bg-white/50">
+                <p className="text-slate-500 text-sm">No flipbooks match your search or filter.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDashboardFlipbookSearch('');
+                    setDashboardFlipbookFilterBy('all');
+                  }}
+                  className="mt-3 px-4 py-1.5 text-xs font-semibold text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors"
+                >
+                  Clear filters
+                </button>
               </div>
             )}
           </div>
@@ -5654,16 +5920,84 @@ function AppContent() {
                 <Loader2 className={cn("w-4 h-4", adminLoading && "animate-spin")} />
               </button>
             </div>
-            <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/50">
-              <div className="relative max-w-sm">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  value={adminFlipbookSearch}
-                  onChange={(e) => setAdminFlipbookSearch(e.target.value)}
-                  placeholder="Search flipbooks by name"
-                  className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
-                />
+            <div className="px-6 py-4 border-b border-slate-100 bg-slate-50/50 space-y-3">
+              <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-center">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={adminFlipbookSearch}
+                    onChange={(e) => setAdminFlipbookSearch(e.target.value)}
+                    placeholder={
+                      adminFlipbookFilterBy === 'link'
+                        ? 'Paste exact flipbook link (e.g. https://flipbook.smqr.link/v/id)'
+                        : adminFlipbookFilterBy === 'owner'
+                        ? 'Search by owner name or email...'
+                        : adminFlipbookFilterBy === 'name'
+                        ? 'Search by flipbook name...'
+                        : 'Search by flipbook name, owner name/email, or exact link...'
+                    }
+                    className="w-full pl-9 pr-8 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400"
+                  />
+                  {adminFlipbookSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setAdminFlipbookSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      title="Clear search"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <select
+                    value={adminFlipbookFilterBy}
+                    onChange={(e) => setAdminFlipbookFilterBy(e.target.value as 'all' | 'name' | 'owner' | 'link')}
+                    className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400"
+                    aria-label="Search field"
+                  >
+                    <option value="all">Search: All fields</option>
+                    <option value="name">Search: Flipbook Name</option>
+                    <option value="owner">Search: Owner Name</option>
+                    <option value="link">Search: Exact Link</option>
+                  </select>
+                  <select
+                    value={adminFlipbookOwnerFilter}
+                    onChange={(e) => setAdminFlipbookOwnerFilter(e.target.value)}
+                    className="px-3 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-700 max-w-[240px] focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-400"
+                    aria-label="Filter by owner"
+                  >
+                    <option value="all">All Owners ({adminFlipbookOwners.length})</option>
+                    {adminFlipbookOwners.map((owner) => (
+                      <option key={owner.id} value={owner.id}>
+                        {owner.label}
+                      </option>
+                    ))}
+                  </select>
+                  {(adminFlipbookSearch || adminFlipbookFilterBy !== 'all' || adminFlipbookOwnerFilter !== 'all') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminFlipbookSearch('');
+                        setAdminFlipbookFilterBy('all');
+                        setAdminFlipbookOwnerFilter('all');
+                      }}
+                      className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
               </div>
+              {(adminFlipbookSearch || adminFlipbookOwnerFilter !== 'all') && (
+                <div className="text-xs text-slate-500">
+                  Showing <span className="font-semibold text-slate-700">{filteredAdminFlipbooks.length}</span> of{' '}
+                  <span className="font-semibold text-slate-700">{allFlipbooks.length}</span> flipbooks
+                  {adminFlipbookFilterBy === 'link' && adminFlipbookSearch.trim() && (
+                    <span className="ml-2 text-blue-600">(exact link match)</span>
+                  )}
+                </div>
+              )}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -5682,14 +6016,34 @@ function AppContent() {
                     <tr key={fb.id} className="hover:bg-slate-50/50 transition-colors">
                       <td className="px-6 py-4">
                         <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-lg bg-blue-100 flex items-center justify-center text-blue-600">
+                          <div className="w-8 h-8 rounded-lg bg-blue-100 flex items-center justify-center text-blue-600 shrink-0">
                             <FileText className="w-4 h-4" />
                           </div>
-                          <span className="text-sm font-medium text-slate-900">{fb.name}</span>
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-slate-900 truncate">{fb.name}</div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const link = getFlipbookShareLink(fb.id);
+                                navigator.clipboard.writeText(link);
+                                notify('success', 'Flipbook link copied to clipboard');
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 hover:text-blue-600 transition-colors mt-0.5"
+                              title={`Click to copy exact link: ${getFlipbookShareLink(fb.id)}`}
+                            >
+                              <LinkIcon className="w-3 h-3 shrink-0" />
+                              <span className="truncate max-w-[200px]">/v/{fb.id}</span>
+                            </button>
+                          </div>
                         </div>
                       </td>
                       <td className="px-6 py-4">
-                        <span className="text-xs text-slate-600">{fb.owner_email}</span>
+                        <div className="flex flex-col">
+                          {fb.owner_name && (
+                            <span className="text-xs font-semibold text-slate-800">{fb.owner_name}</span>
+                          )}
+                          <span className="text-xs text-slate-500">{fb.owner_email}</span>
+                        </div>
                       </td>
                       <td className="px-6 py-4">
                         <span className="text-xs text-slate-400">{new Date(fb.created_at).toLocaleDateString()}</span>
@@ -5830,7 +6184,7 @@ function AppContent() {
                   <input
                     value={adminUserSearch}
                     onChange={(e) => setAdminUserSearch(e.target.value)}
-                    placeholder="Search users by email"
+                    placeholder="Search users by name or email"
                     className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg"
                   />
                 </div>

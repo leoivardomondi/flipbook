@@ -104,8 +104,8 @@ const FALLBACK_FONT_CATALOG = [
   category: family.includes("Times") || family.includes("Georgia") || family.includes("Serif") || family.includes("Merriweather") || family.includes("Playfair")
     ? "serif"
     : family.includes("Courier")
-    ? "monospace"
-    : "sans-serif",
+      ? "monospace"
+      : "sans-serif",
   source: family === "Arial" || family === "Helvetica" || family === "Verdana" || family === "Times New Roman" || family === "Georgia" || family === "Courier New" || family === "Impact"
     ? "system"
     : "google"
@@ -545,8 +545,8 @@ async function runNvidiaOcr(pages: NvidiaOcrInputPage[], mergeLevel: NvidiaOcrMe
         const result = resultPages.find((item: any) => Number(item?.index) === index) || resultPages[index] || {};
         const detections = Array.isArray(result?.text_detections)
           ? result.text_detections
-              .map((detection: any) => normalizeNvidiaOcrDetection(detection, page))
-              .filter(Boolean)
+            .map((detection: any) => normalizeNvidiaOcrDetection(detection, page))
+            .filter(Boolean)
           : [];
         return {
           index,
@@ -785,10 +785,10 @@ function estimatePdfTextWidth(text: string, fontSize: number, fontFamily?: strin
     family.includes("courier") || family.includes("mono")
       ? 0.6
       : family.includes("times") || family.includes("georgia") || family.includes("serif")
-      ? 0.5
-      : family.includes("impact")
-      ? 0.62
-      : 0.54;
+        ? 0.5
+        : family.includes("impact")
+          ? 0.62
+          : 0.54;
   return text.length * fontSize * widthFactor;
 }
 
@@ -842,8 +842,8 @@ function buildPdfTextEditCommands(edits: MenuTextEdit[], pageIndex: number, widt
       align === "right"
         ? x + boxWidth - padding - textWidth
         : align === "center"
-        ? x + (boxWidth - textWidth) / 2
-        : x + padding;
+          ? x + (boxWidth - textWidth) / 2
+          : x + padding;
     const textY = y + Math.max(fontSize * 0.28, (boxHeight - fontSize) / 2);
     const fontResource = getPdfTextEditFontResource(edit);
 
@@ -1271,7 +1271,7 @@ function isLocalRequest(req: express.Request) {
 async function getPool() {
   if (pool) return pool;
   if (!fs.existsSync(CONFIG_PATH)) return null;
-  
+
   const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
   pool = mysql.createPool({
     host: config.host,
@@ -1524,7 +1524,7 @@ function loadConfig() {
     return null;
   }
   let config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
-  
+
   // Auto-generate appApiKey if missing
   if (!config.appApiKey) {
     config.appApiKey = Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
@@ -1616,8 +1616,8 @@ async function startServer() {
     const rawPages = Array.isArray(req.body?.pages)
       ? req.body.pages
       : Array.isArray(req.body?.images)
-      ? req.body.images.map((dataUrl: string) => ({ dataUrl }))
-      : [];
+        ? req.body.images.map((dataUrl: string) => ({ dataUrl }))
+        : [];
     const pages = rawPages
       .slice(0, NVIDIA_OCR_MAX_IMAGES)
       .map((page: any) => ({
@@ -1677,7 +1677,7 @@ async function startServer() {
       // Test connection
       const testPool = mysql.createPool({ host, user, password, database });
       await testPool.getConnection();
-      
+
       // Init tables
       await initDatabase(testPool);
       await testPool.end();
@@ -1688,10 +1688,10 @@ async function startServer() {
       }
 
       // Save config
-      const config = { 
-        host, 
-        user, 
-        password, 
+      const config = {
+        host,
+        user,
+        password,
         database,
         storagePath: storagePath || path.join(__dirname, "storage"),
         ssoEnabled: !!ssoEnabled,
@@ -1701,10 +1701,10 @@ async function startServer() {
         appApiKey: appApiKey || Math.random().toString(36).substring(2, 15)
       };
       fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-      
+
       res.json({ success: true });
-      
-      pool = null; 
+
+      pool = null;
     } catch (err: any) {
       res.status(500).json({ error: "Database connection failed: " + err.message });
     }
@@ -1734,8 +1734,8 @@ async function startServer() {
           error: "Invalid API key",
           sourceIp: req.ip
         });
-        return res.status(401).json({ 
-          errors: [{ title: "Unauthorized: Invalid API key" }] 
+        return res.status(401).json({
+          errors: [{ title: "Unauthorized: Invalid API key" }]
         });
       }
 
@@ -1756,8 +1756,8 @@ async function startServer() {
           error: "Email is required",
           sourceIp: req.ip
         });
-        return res.status(400).json({ 
-          errors: [{ title: "Email is required" }] 
+        return res.status(400).json({
+          errors: [{ title: "Email is required" }]
         });
       }
 
@@ -1956,8 +1956,8 @@ async function startServer() {
         sourceIp: req.ip
       });
       console.error("[SSO] Login error:", err);
-      res.status(500).json({ 
-        errors: [{ title: "SSO login failed: " + err.message }] 
+      res.status(500).json({
+        errors: [{ title: "SSO login failed: " + err.message }]
       });
     }
   });
@@ -2511,6 +2511,7 @@ async function startServer() {
           COALESCE(f.completed_count, 0) AS completed_count,
           COALESCE(f.replacement_count, 0) AS replacement_count,
           u.email as owner_email,
+          u.name as owner_name,
           u.id as owner_id
         FROM flipbooks f
         JOIN users u ON f.user_id = u.id
@@ -3142,12 +3143,36 @@ async function startServer() {
     }
   });
 
+  const hasValidAdminApiKey = (req: express.Request, config: any) => {
+    const apiKey = req.header("x-app-api-key");
+    return Boolean(config?.appApiKey && apiKey && apiKey === config.appApiKey);
+  };
+
+  const isAuthorizedAdminOverride = async (req: express.Request, db: mysql.Pool, config: any) => {
+    if (!hasValidAdminApiKey(req, config)) return false;
+    const actorUserId = req.body?.actorUserId;
+    if (actorUserId !== undefined && actorUserId !== null && actorUserId !== "") {
+      const actorUser = await getActorUser(db, actorUserId);
+      return Boolean(actorUser && isAdminRole(actorUser.role) && !actorUser.suspended_at);
+    }
+    return true;
+  };
+
   app.post("/api/admin/impersonate", requireAdminApiKey, async (req, res) => {
-    const { userId } = req.body;
+    const { userId, actorUserId } = req.body;
     const db = await getPool();
     if (!db) return res.status(500).json({ error: "Database not connected" });
 
     try {
+      let actingAdminId: number | null = null;
+      if (actorUserId !== undefined && actorUserId !== null && actorUserId !== "") {
+        const actorUser = await getActorUser(db, actorUserId);
+        if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+          return res.status(403).json({ error: "Only active admins can impersonate users" });
+        }
+        actingAdminId = actorUser.id;
+      }
+
       const [rows]: any = await db.execute("SELECT * FROM users WHERE id = ?", [userId]);
       const user = rows[0];
       if (user) {
@@ -3161,11 +3186,12 @@ async function startServer() {
           role: user.role,
           authSource: user.auth_source || null,
           impersonated: true,
+          impersonatedByAdminId: actingAdminId,
           planId: user.external_plan_id || null,
           planName: user.external_plan_name || null,
           maxFlipbooks: userFlipbooksLimit(user),
           flipbooksLimit: userFlipbooksLimit(user),
-          editPdfDirectly: Boolean(user.edit_pdf_directly)
+          editPdfDirectly: true
         });
       } else {
         res.status(404).json({ error: "User not found" });
@@ -3182,7 +3208,7 @@ async function startServer() {
     const { id, page } = req.params;
     const bookDir = path.join(config.storagePath, id);
     const filePath = pickStoredPageFile(bookDir, page, req.query.w);
-    
+
     if (filePath) {
       res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       res.setHeader("Vary", "Accept");
@@ -3197,18 +3223,18 @@ async function startServer() {
     const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
     const db = await getPool();
     if (!db) return res.status(500).json({ error: "Database not connected" });
-    
+
     if (!userId) {
       return res.status(400).json({ error: "User ID is required" });
     }
-    
+
     const uId = parseInt(userId.toString());
     const id = Math.random().toString(36).substring(2, 15);
     const startTime = Date.now();
-    
+
     try {
       const [userRows]: any = await db.execute(
-        "SELECT id, email, auth_source, external_plan_name, COALESCE(flipbooks_limit, max_flipbooks) AS flipbooks_limit, max_flipbooks, edit_pdf_directly FROM users WHERE id = ?",
+        "SELECT id, email, role, auth_source, external_plan_name, COALESCE(flipbooks_limit, max_flipbooks) AS flipbooks_limit, max_flipbooks, edit_pdf_directly FROM users WHERE id = ?",
         [uId]
       );
       const owner = userRows[0];
@@ -3216,7 +3242,10 @@ async function startServer() {
         return res.status(404).json({ error: "User not found" });
       }
 
-      if (Array.isArray(textEdits) && textEdits.length > 0 && !Boolean(owner.edit_pdf_directly)) {
+      const adminOverride = await isAuthorizedAdminOverride(req, db, config);
+      const canEditDirectly = Boolean(owner.edit_pdf_directly) || isAdminRole(owner.role) || adminOverride;
+
+      if (Array.isArray(textEdits) && textEdits.length > 0 && !canEditDirectly) {
         return res.status(403).json({
           error: `Your ${owner.external_plan_name || "current"} plan does not include Edit PDF directly. Upgrade in Seamless QR Code to use direct PDF editing.`,
           code: "EDIT_PDF_DIRECTLY_DISABLED",
@@ -3265,7 +3294,7 @@ async function startServer() {
         [id, uId, name, pagesJson, settingsJson, overlaysJson, textsJson, ocrJson, textEditsJson]
       );
       await recordTextEditSession(db, id, uId, textEdits || []);
-      
+
       const duration = Date.now() - startTime;
       console.log(`POST /api/flipbooks - Save successful in ${duration}ms`);
 
@@ -3314,7 +3343,21 @@ async function startServer() {
     try {
       const uId = parseInt(userId.toString());
       const [flipbooks]: any = await db.execute(
-        "SELECT id, name, created_at, COALESCE(content_updated_at, created_at) AS updated_at, view_count, total_view_time, total_pages_viewed, completed_count FROM flipbooks WHERE user_id = ? ORDER BY COALESCE(content_updated_at, created_at) DESC",
+        `SELECT
+          f.id,
+          f.name,
+          f.created_at,
+          COALESCE(f.content_updated_at, f.created_at) AS updated_at,
+          f.view_count,
+          f.total_view_time,
+          f.total_pages_viewed,
+          f.completed_count,
+          u.name AS owner_name,
+          u.email AS owner_email
+        FROM flipbooks f
+        LEFT JOIN users u ON f.user_id = u.id
+        WHERE f.user_id = ?
+        ORDER BY COALESCE(f.content_updated_at, f.created_at) DESC`,
         [uId]
       );
       res.json(flipbooks.map((flipbook: any) => ({
@@ -3390,7 +3433,7 @@ async function startServer() {
         const texts = flipbook.texts_json ? JSON.parse(flipbook.texts_json) : [];
         const ocr = flipbook.ocr_json ? JSON.parse(flipbook.ocr_json) : [];
         const textEdits = flipbook.text_edits_json ? JSON.parse(flipbook.text_edits_json) : [];
-        
+
         res.json({
           ...flipbook,
           pages: pages,
@@ -3538,7 +3581,7 @@ async function startServer() {
 
     try {
       const email = req.query.email;
-      
+
       if (!email || typeof email !== "string") {
         return res.status(400).json({ error: "Email parameter is required" });
       }
@@ -3628,7 +3671,7 @@ async function startServer() {
     try {
       const [existingRows]: any = await db.execute(
         `SELECT f.id, f.user_id, f.text_edits_json,
-                u.auth_source, u.external_plan_name,
+                u.role AS owner_role, u.auth_source, u.external_plan_name,
                 COALESCE(u.flipbooks_limit, u.max_flipbooks) AS flipbooks_limit,
                 u.edit_pdf_directly
          FROM flipbooks f
@@ -3640,7 +3683,9 @@ async function startServer() {
       if (!existingFlipbook) {
         return res.status(404).json({ error: "Flipbook not found" });
       }
-      if (!Boolean(existingFlipbook.edit_pdf_directly)) {
+      const adminOverride = await isAuthorizedAdminOverride(req, db, config);
+      const canEditDirectly = Boolean(existingFlipbook.edit_pdf_directly) || isAdminRole(existingFlipbook.owner_role) || adminOverride;
+      if (!canEditDirectly) {
         return res.status(403).json({
           error: `Your ${existingFlipbook.external_plan_name || "current"} plan does not include Edit PDF directly. Upgrade in Seamless QR Code to edit PDFs directly.`,
           code: "EDIT_PDF_DIRECTLY_DISABLED",
@@ -3734,14 +3779,14 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     console.log("[Startup] Starting in Production mode...");
-    
+
     // Serve static files
     app.use(express.static(distPath));
 
     // Handle all other routes by serving index.html
     app.get("*", (req, res) => {
       const indexPath = path.join(distPath, "index.html");
-      
+
       if (fs.existsSync(indexPath)) {
         res.sendFile(indexPath);
       } else {

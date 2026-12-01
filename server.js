@@ -2139,6 +2139,7 @@ async function startServer() {
           COALESCE(f.completed_count, 0) AS completed_count,
           COALESCE(f.replacement_count, 0) AS replacement_count,
           u.email as owner_email,
+          u.name as owner_name,
           u.id as owner_id
         FROM flipbooks f
         JOIN users u ON f.user_id = u.id
@@ -2662,12 +2663,34 @@ async function startServer() {
             res.status(500).json({ error: "Failed to sync user: " + err.message });
         }
     });
+    const hasValidAdminApiKey = (req, config) => {
+        const apiKey = req.header("x-app-api-key");
+        return Boolean(config?.appApiKey && apiKey && apiKey === config.appApiKey);
+    };
+    const isAuthorizedAdminOverride = async (req, db, config) => {
+        if (!hasValidAdminApiKey(req, config))
+            return false;
+        const actorUserId = req.body?.actorUserId;
+        if (actorUserId !== undefined && actorUserId !== null && actorUserId !== "") {
+            const actorUser = await getActorUser(db, actorUserId);
+            return Boolean(actorUser && isAdminRole(actorUser.role) && !actorUser.suspended_at);
+        }
+        return true;
+    };
     app.post("/api/admin/impersonate", requireAdminApiKey, async (req, res) => {
-        const { userId } = req.body;
+        const { userId, actorUserId } = req.body;
         const db = await getPool();
         if (!db)
             return res.status(500).json({ error: "Database not connected" });
         try {
+            let actingAdminId = null;
+            if (actorUserId !== undefined && actorUserId !== null && actorUserId !== "") {
+                const actorUser = await getActorUser(db, actorUserId);
+                if (!actorUser || !isAdminRole(actorUser.role) || actorUser.suspended_at) {
+                    return res.status(403).json({ error: "Only active admins can impersonate users" });
+                }
+                actingAdminId = actorUser.id;
+            }
             const [rows] = await db.execute("SELECT * FROM users WHERE id = ?", [userId]);
             const user = rows[0];
             if (user) {
@@ -2681,11 +2704,12 @@ async function startServer() {
                     role: user.role,
                     authSource: user.auth_source || null,
                     impersonated: true,
+                    impersonatedByAdminId: actingAdminId,
                     planId: user.external_plan_id || null,
                     planName: user.external_plan_name || null,
                     maxFlipbooks: userFlipbooksLimit(user),
                     flipbooksLimit: userFlipbooksLimit(user),
-                    editPdfDirectly: Boolean(user.edit_pdf_directly)
+                    editPdfDirectly: true
                 });
             }
             else {
@@ -2726,12 +2750,14 @@ async function startServer() {
         const id = Math.random().toString(36).substring(2, 15);
         const startTime = Date.now();
         try {
-            const [userRows] = await db.execute("SELECT id, email, auth_source, external_plan_name, COALESCE(flipbooks_limit, max_flipbooks) AS flipbooks_limit, max_flipbooks, edit_pdf_directly FROM users WHERE id = ?", [uId]);
+            const [userRows] = await db.execute("SELECT id, email, role, auth_source, external_plan_name, COALESCE(flipbooks_limit, max_flipbooks) AS flipbooks_limit, max_flipbooks, edit_pdf_directly FROM users WHERE id = ?", [uId]);
             const owner = userRows[0];
             if (!owner) {
                 return res.status(404).json({ error: "User not found" });
             }
-            if (Array.isArray(textEdits) && textEdits.length > 0 && !Boolean(owner.edit_pdf_directly)) {
+            const adminOverride = await isAuthorizedAdminOverride(req, db, config);
+            const canEditDirectly = Boolean(owner.edit_pdf_directly) || isAdminRole(owner.role) || adminOverride;
+            if (Array.isArray(textEdits) && textEdits.length > 0 && !canEditDirectly) {
                 return res.status(403).json({
                     error: `Your ${owner.external_plan_name || "current"} plan does not include Edit PDF directly. Upgrade in Seamless QR Code to use direct PDF editing.`,
                     code: "EDIT_PDF_DIRECTLY_DISABLED",
@@ -2815,7 +2841,21 @@ async function startServer() {
         }
         try {
             const uId = parseInt(userId.toString());
-            const [flipbooks] = await db.execute("SELECT id, name, created_at, COALESCE(content_updated_at, created_at) AS updated_at, view_count, total_view_time, total_pages_viewed, completed_count FROM flipbooks WHERE user_id = ? ORDER BY COALESCE(content_updated_at, created_at) DESC", [uId]);
+            const [flipbooks] = await db.execute(`SELECT
+          f.id,
+          f.name,
+          f.created_at,
+          COALESCE(f.content_updated_at, f.created_at) AS updated_at,
+          f.view_count,
+          f.total_view_time,
+          f.total_pages_viewed,
+          f.completed_count,
+          u.name AS owner_name,
+          u.email AS owner_email
+        FROM flipbooks f
+        LEFT JOIN users u ON f.user_id = u.id
+        WHERE f.user_id = ?
+        ORDER BY COALESCE(f.content_updated_at, f.created_at) DESC`, [uId]);
             res.json(flipbooks.map((flipbook) => ({
                 ...flipbook,
                 thumbnailUrl: `/api/storage/${flipbook.id}/0?w=360`
@@ -3075,7 +3115,7 @@ async function startServer() {
             return res.status(500).json({ error: "Database not connected" });
         try {
             const [existingRows] = await db.execute(`SELECT f.id, f.user_id, f.text_edits_json,
-                u.auth_source, u.external_plan_name,
+                u.role AS owner_role, u.auth_source, u.external_plan_name,
                 COALESCE(u.flipbooks_limit, u.max_flipbooks) AS flipbooks_limit,
                 u.edit_pdf_directly
          FROM flipbooks f
@@ -3085,7 +3125,9 @@ async function startServer() {
             if (!existingFlipbook) {
                 return res.status(404).json({ error: "Flipbook not found" });
             }
-            if (!Boolean(existingFlipbook.edit_pdf_directly)) {
+            const adminOverride = await isAuthorizedAdminOverride(req, db, config);
+            const canEditDirectly = Boolean(existingFlipbook.edit_pdf_directly) || isAdminRole(existingFlipbook.owner_role) || adminOverride;
+            if (!canEditDirectly) {
                 return res.status(403).json({
                     error: `Your ${existingFlipbook.external_plan_name || "current"} plan does not include Edit PDF directly. Upgrade in Seamless QR Code to edit PDFs directly.`,
                     code: "EDIT_PDF_DIRECTLY_DISABLED",
