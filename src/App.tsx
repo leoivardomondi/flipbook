@@ -947,6 +947,11 @@ function AppContent() {
   const [editingUserEmail, setEditingUserEmail] = useState<{ id: number; email: string } | null>(null);
   const [newEmailInput, setNewEmailInput] = useState('');
   const [savingEmail, setSavingEmail] = useState(false);
+  const [editingUserPlan, setEditingUserPlan] = useState<{ id: number; email: string; planName: string; currentLimit: number | null } | null>(null);
+  const [planLimitInput, setPlanLimitInput] = useState('');
+  const [planNameInput, setPlanNameInput] = useState('');
+  const [applyToAllOnPlan, setApplyToAllOnPlan] = useState(false);
+  const [savingUserPlan, setSavingUserPlan] = useState(false);
   const scrollPanStartRef = useRef<{ pointerX: number; pointerY: number; scrollLeft: number; scrollTop: number } | null>(null);
   const [adminConfig, setAdminConfig] = useState({
     ssoEnabled: false,
@@ -2602,12 +2607,12 @@ function AppContent() {
     }
   };
 
-  const fetchFlipbooks = async (userId: number) => {
+  const fetchFlipbooks = async (userId: number, forcePlanRefresh = false) => {
     console.log("Fetching flipbooks for user:", userId);
     try {
       const [res, meRes] = await Promise.all([
         fetch(`/api/flipbooks?userId=${userId}`),
-        fetch(`/api/auth/me?userId=${userId}`).catch(() => null)
+        fetch(`/api/auth/me?userId=${userId}${forcePlanRefresh ? '&force=1' : ''}`).catch(() => null)
       ]);
       if (!res.ok) {
         const errText = await res.text();
@@ -5023,9 +5028,9 @@ function AppContent() {
               <div className="flex flex-row sm:flex-col items-center sm:items-end justify-between sm:justify-start w-full sm:w-auto gap-2">
                 <div className="flex items-center gap-2">
                   <button 
-                    onClick={() => fetchFlipbooks(user!.id)}
+                    onClick={() => fetchFlipbooks(user!.id, true)}
                     className="p-2 hover:bg-slate-200 rounded-lg text-slate-400 hover:text-slate-900 transition-colors"
-                    title="Refresh List"
+                    title="Refresh List & Sync Plan"
                   >
                     <Loader2 className="w-4 h-4" />
                   </button>
@@ -6981,11 +6986,33 @@ function AppContent() {
                                   : null;
                               return (
                                 <>
-                                  <span className="text-xs font-semibold text-slate-700">
-                                    {u.flipbook_count || 0}{userLimit !== null ? ` / ${userLimit}` : ''}
-                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-slate-700">
+                                      {u.flipbook_count || 0}{userLimit !== null ? ` / ${userLimit}` : ''}
+                                    </span>
+                                    {isAdminRole(user?.role) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingUserPlan({
+                                            id: u.id,
+                                            email: u.email,
+                                            planName: u.external_plan_name || '',
+                                            currentLimit: userLimit
+                                          });
+                                          setPlanLimitInput(userLimit === null ? '-1' : String(userLimit));
+                                          setPlanNameInput(u.external_plan_name || '');
+                                          setApplyToAllOnPlan(Boolean(u.external_plan_name));
+                                        }}
+                                        className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-100 hover:bg-blue-100 text-slate-500 hover:text-blue-700 transition-colors"
+                                        title="Edit user / plan flipbooks limit"
+                                      >
+                                        Edit limit
+                                      </button>
+                                    )}
+                                  </div>
                                   {(u.external_plan_name || userLimit !== null) && (
-                                    <span className="text-[10px] text-slate-400 truncate max-w-[140px]">
+                                    <span className="text-[10px] text-slate-400 truncate max-w-[160px]">
                                       {u.external_plan_name || 'Synced'} {userLimit === null ? '(Unlimited)' : `(Max ${userLimit})`}
                                     </span>
                                   )}
@@ -7165,6 +7192,154 @@ function AppContent() {
                       >
                         {savingEmail ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                         Save Email
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {editingUserPlan && (
+              <div
+                className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50"
+                onClick={() => !savingUserPlan && setEditingUserPlan(null)}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="bg-white rounded-2xl w-full max-w-md shadow-2xl border border-slate-200 overflow-hidden"
+                >
+                  <div className="px-5 py-4 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+                        <SlidersHorizontal className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">Update Flipbooks Limit</h3>
+                        <p className="text-xs text-slate-500 truncate max-w-[260px]">{editingUserPlan.email}</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingUserPlan(null)}
+                      className="p-1.5 hover:bg-slate-200/60 rounded-lg text-slate-400 hover:text-slate-600"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const raw = planLimitInput.trim();
+                      if (raw === '' || Number.isNaN(Number(raw))) {
+                        notify('error', 'Enter a valid number (e.g. 60, or -1 for unlimited)');
+                        return;
+                      }
+                      setSavingUserPlan(true);
+                      try {
+                        let key = adminApiKey;
+                        if (!key) {
+                          const keyRes = await fetch('/api/admin/api-key');
+                          if (keyRes.ok) {
+                            const kd = await keyRes.json();
+                            key = kd.apiKey;
+                            setAdminApiKey(key);
+                          }
+                        }
+                        const res = await fetch(`/api/admin/users/${editingUserPlan.id}/plan`, {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            'x-app-api-key': key || ''
+                          },
+                          body: JSON.stringify({
+                            flipbooksLimit: Number(raw),
+                            planName: planNameInput.trim() || undefined,
+                            applyToAllOnPlan,
+                            actorUserId: user?.id
+                          })
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (res.ok) {
+                          const label = data.flipbooksLimit === null ? 'Unlimited' : data.flipbooksLimit;
+                          notify(
+                            'success',
+                            applyToAllOnPlan && data.updatedUsersCount > 1
+                              ? `Updated flipbooks limit to ${label} for ${data.updatedUsersCount} users on "${data.planName || editingUserPlan.planName}"`
+                              : `Flipbooks limit updated to ${label}`
+                          );
+                          await fetchAdminData();
+                          if (user?.id) fetchFlipbooks(user.id);
+                          setEditingUserPlan(null);
+                        } else {
+                          notify('error', data.error || 'Failed to update flipbooks limit');
+                        }
+                      } catch (err: any) {
+                        notify('error', err?.message || 'Error updating flipbooks limit');
+                      } finally {
+                        setSavingUserPlan(false);
+                      }
+                    }}
+                    className="p-5 space-y-4"
+                  >
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Plan Name</label>
+                      <input
+                        type="text"
+                        value={planNameInput}
+                        onChange={(e) => setPlanNameInput(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        placeholder="e.g. Lifetime deal"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Flipbooks Limit</label>
+                      <input
+                        type="number"
+                        min={-1}
+                        required
+                        value={planLimitInput}
+                        onChange={(e) => setPlanLimitInput(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        placeholder="e.g. 60 (-1 for unlimited)"
+                        autoFocus
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Total flipbooks allowed. Set <code className="font-mono bg-slate-100 px-1 rounded">-1</code> for unlimited.
+                      </p>
+                    </div>
+
+                    {(planNameInput.trim() || editingUserPlan.planName) && (
+                      <label className="flex items-start gap-2.5 p-3 rounded-xl bg-blue-50/70 border border-blue-100 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={applyToAllOnPlan}
+                          onChange={(e) => setApplyToAllOnPlan(e.target.checked)}
+                          className="mt-0.5"
+                        />
+                        <span className="text-xs text-slate-700">
+                          Apply this limit to <strong>all users</strong> currently on the{' '}
+                          <strong>{planNameInput.trim() || editingUserPlan.planName}</strong> plan
+                        </span>
+                      </label>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingUserPlan(null)}
+                        className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-100 transition-colors"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingUserPlan}
+                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition-colors inline-flex items-center gap-1.5"
+                      >
+                        {savingUserPlan ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                        Save Limit
                       </button>
                     </div>
                   </form>
