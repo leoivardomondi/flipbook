@@ -1515,11 +1515,42 @@ async function verifyAccountPassword(password: string, storedPassword: unknown) 
   return bcrypt.compare(password, storedPassword);
 }
 
-function normalizePlanLimit(value: unknown) {
-  if (value === undefined || value === null || value === "") return null;
+type ParsedPlanLimit = {
+  provided: boolean;
+  limit: number | null;
+};
+
+function parseExplicitPlanLimit(value: unknown): ParsedPlanLimit {
+  if (value === undefined || value === null || value === "") {
+    return { provided: false, limit: null };
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) return { provided: false, limit: null };
+    if (normalized === "unlimited" || normalized === "infinite" || normalized === "infinity" || normalized === "∞") {
+      return { provided: true, limit: null };
+    }
+  }
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return null;
-  return Math.max(0, Math.floor(parsed));
+  if (!Number.isFinite(parsed)) {
+    return { provided: false, limit: null };
+  }
+  if (parsed < 0) {
+    return { provided: true, limit: null };
+  }
+  return { provided: true, limit: Math.floor(parsed) };
+}
+
+function resolveFirstExplicitPlanLimit(candidates: unknown[]): ParsedPlanLimit {
+  for (const candidate of candidates) {
+    const result = parseExplicitPlanLimit(candidate);
+    if (result.provided) return result;
+  }
+  return { provided: false, limit: null };
+}
+
+function normalizePlanLimit(value: unknown) {
+  return parseExplicitPlanLimit(value).limit;
 }
 
 function normalizeOptionalBooleanFlag(value: unknown) {
@@ -1562,29 +1593,67 @@ function serializeEntitlements(entitlements: Record<string, any>) {
   return Object.keys(entitlements).length > 0 ? JSON.stringify(entitlements) : null;
 }
 
+function hasPlanPayload(body: any) {
+  if (!body || typeof body !== "object") return false;
+  const keys = [
+    "planId",
+    "plan_id",
+    "planName",
+    "plan_name",
+    "plan",
+    "limits",
+    "plan_settings",
+    "flipbooks_limit",
+    "flipbooksLimit",
+    "maxFlipbooks",
+    "max_flipbooks",
+    "edit_pdf_directly",
+    "editPdfDirectly",
+    "flipbook_entitlements",
+    "flipbookEntitlements"
+  ];
+  return keys.some((key) => body[key] !== undefined);
+}
+
 function extractSsoPlan(body: any) {
   const plan = body?.plan;
+  const planSettings = plan?.settings && typeof plan.settings === "object" ? plan.settings : {};
+  const bodyPlanSettings = body?.plan_settings && typeof body.plan_settings === "object" ? body.plan_settings : {};
   const limits = body?.limits;
   const entitlements = parseSsoEntitlements(body?.flipbook_entitlements ?? body?.flipbookEntitlements);
   const entitlementLimits = entitlements?.limits && typeof entitlements.limits === "object" ? entitlements.limits : {};
   const entitlementFeatures = entitlements?.features && typeof entitlements.features === "object" ? entitlements.features : {};
   const planId = normalizeOptionalString(body?.planId) || normalizeOptionalString(body?.plan_id) || normalizeOptionalString(plan?.id);
   const planName = normalizeOptionalString(body?.planName) || normalizeOptionalString(body?.plan_name) || normalizeOptionalString(plan?.name);
-  const flipbooksLimit =
-    normalizePlanLimit(body?.flipbooks_limit) ??
-    normalizePlanLimit(body?.flipbooksLimit) ??
-    normalizePlanLimit(entitlements?.flipbooks_limit) ??
-    normalizePlanLimit(entitlements?.flipbooksLimit) ??
-    normalizePlanLimit(entitlementLimits?.flipbooks_limit) ??
-    normalizePlanLimit(entitlementLimits?.flipbooksLimit) ??
-    normalizePlanLimit(entitlementLimits?.flipbooks) ??
-    normalizePlanLimit(body?.maxFlipbooks) ??
-    normalizePlanLimit(body?.max_flipbooks) ??
-    normalizePlanLimit(plan?.maxFlipbooks) ??
-    normalizePlanLimit(plan?.max_flipbooks) ??
-    normalizePlanLimit(limits?.flipbooks) ??
-    normalizePlanLimit(limits?.maxFlipbooks) ??
-    inferFlipbooksLimitFromPlanName(planName);
+  const explicitLimit = resolveFirstExplicitPlanLimit([
+    body?.flipbooks_limit,
+    body?.flipbooksLimit,
+    entitlements?.flipbooks_limit,
+    entitlements?.flipbooksLimit,
+    entitlementLimits?.flipbooks_limit,
+    entitlementLimits?.flipbooksLimit,
+    entitlementLimits?.flipbooks,
+    entitlementLimits?.max_flipbooks,
+    entitlementLimits?.maxFlipbooks,
+    body?.maxFlipbooks,
+    body?.max_flipbooks,
+    plan?.flipbooks_limit,
+    plan?.flipbooksLimit,
+    plan?.maxFlipbooks,
+    plan?.max_flipbooks,
+    planSettings?.flipbooks_limit,
+    planSettings?.flipbooksLimit,
+    bodyPlanSettings?.flipbooks_limit,
+    bodyPlanSettings?.flipbooksLimit,
+    limits?.flipbooks_limit,
+    limits?.flipbooksLimit,
+    limits?.flipbooks,
+    limits?.maxFlipbooks,
+    limits?.max_flipbooks
+  ]);
+  const flipbooksLimit = explicitLimit.provided
+    ? explicitLimit.limit
+    : inferFlipbooksLimitFromPlanName(planName);
   const editPdfDirectly =
     normalizeOptionalBooleanFlag(body?.edit_pdf_directly) ??
     normalizeOptionalBooleanFlag(body?.editPdfDirectly) ??
@@ -1592,6 +1661,8 @@ function extractSsoPlan(body: any) {
     normalizeOptionalBooleanFlag(entitlements?.editPdfDirectly) ??
     normalizeOptionalBooleanFlag(entitlementFeatures?.edit_pdf_directly) ??
     normalizeOptionalBooleanFlag(entitlementFeatures?.editPdfDirectly) ??
+    normalizeOptionalBooleanFlag(planSettings?.edit_pdf_directly) ??
+    normalizeOptionalBooleanFlag(planSettings?.editPdfDirectly) ??
     false;
 
   return {
@@ -1599,6 +1670,7 @@ function extractSsoPlan(body: any) {
     planName,
     flipbooksLimit,
     maxFlipbooks: flipbooksLimit,
+    hasExplicitLimit: explicitLimit.provided,
     editPdfDirectly,
     entitlementsJson: serializeEntitlements(entitlements)
   };
@@ -1606,7 +1678,10 @@ function extractSsoPlan(body: any) {
 
 function userFlipbooksLimit(user: any) {
   const limit = user?.flipbooks_limit ?? user?.max_flipbooks ?? null;
-  return limit === null || limit === undefined ? null : Number(limit);
+  if (limit === null || limit === undefined || limit === "") return null;
+  const parsed = Number(limit);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.floor(parsed);
 }
 
 function isUserRole(value: unknown): value is UserRole {
@@ -2560,6 +2635,51 @@ async function startServer() {
     });
   });
 
+  app.get("/api/auth/me", async (req, res) => {
+    const rawUserId = Number(req.query.userId);
+    if (!Number.isInteger(rawUserId) || rawUserId <= 0) {
+      return res.status(400).json({ error: "Valid userId is required" });
+    }
+
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    try {
+      const [rows]: any = await db.execute(
+        `SELECT id, email, name, role, auth_source, external_plan_id, external_plan_name,
+                flipbooks_limit, max_flipbooks, edit_pdf_directly, suspended_at, plan_synced_at
+         FROM users
+         WHERE id = ?
+         LIMIT 1`,
+        [rawUserId]
+      );
+      const user = rows?.[0];
+      if (!user) {
+        return res.status(404).json({ error: "User not found" });
+      }
+      if (user.suspended_at) {
+        return res.status(403).json({ error: "This account has been suspended", suspendedAt: user.suspended_at });
+      }
+      const limit = userFlipbooksLimit(user);
+      res.json({
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        authSource: user.auth_source || null,
+        planId: user.external_plan_id || null,
+        planName: user.external_plan_name || null,
+        maxFlipbooks: limit,
+        flipbooksLimit: limit,
+        editPdfDirectly: Boolean(user.edit_pdf_directly),
+        planSyncedAt: user.plan_synced_at || null
+      });
+    } catch (err) {
+      console.error("GET /api/auth/me - Error:", err);
+      res.status(500).json({ error: "Failed to load user profile" });
+    }
+  });
+
   app.post("/api/auth/local", async (req, res) => {
     if (!isLocalRequest(req)) {
       return res.status(403).json({ error: "Local development login is only available on localhost." });
@@ -3094,6 +3214,11 @@ async function startServer() {
           u.role,
           u.auth_source,
           u.external_user_id,
+          u.external_plan_id,
+          u.external_plan_name,
+          u.flipbooks_limit,
+          u.max_flipbooks,
+          u.edit_pdf_directly,
           u.suspended_at,
           u.suspended_by,
           u.created_at,
@@ -3738,7 +3863,9 @@ async function startServer() {
       // 1. Find by external_user_id (Seamless QR Code ID)
       if (externalUserId) {
         const [rows]: any = await db.execute(
-          "SELECT id, email, name, role, external_user_id FROM users WHERE external_user_id = ?",
+          `SELECT id, email, name, role, auth_source, external_user_id, external_plan_id, external_plan_name,
+                  flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json
+           FROM users WHERE external_user_id = ?`,
           [externalUserId]
         );
         targetUser = rows[0];
@@ -3747,7 +3874,9 @@ async function startServer() {
       // 2. Find by old_email
       if (!targetUser && oldEmail) {
         const [rows]: any = await db.execute(
-          "SELECT id, email, name, role, external_user_id FROM users WHERE LOWER(TRIM(email)) = ?",
+          `SELECT id, email, name, role, auth_source, external_user_id, external_plan_id, external_plan_name,
+                  flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json
+           FROM users WHERE LOWER(TRIM(email)) = ?`,
           [oldEmail]
         );
         targetUser = rows[0];
@@ -3756,7 +3885,9 @@ async function startServer() {
       // 3. Find by new_email
       if (!targetUser && newEmail) {
         const [rows]: any = await db.execute(
-          "SELECT id, email, name, role, external_user_id FROM users WHERE LOWER(TRIM(email)) = ?",
+          `SELECT id, email, name, role, auth_source, external_user_id, external_plan_id, external_plan_name,
+                  flipbooks_limit, max_flipbooks, edit_pdf_directly, flipbook_entitlements_json
+           FROM users WHERE LOWER(TRIM(email)) = ?`,
           [newEmail]
         );
         targetUser = rows[0];
@@ -3769,6 +3900,7 @@ async function startServer() {
       const updates: string[] = [];
       const params: any[] = [];
       let emailChanged = false;
+      let planChanged = false;
       const previousEmail = targetUser.email;
 
       if (newEmail && newEmail !== targetUser.email.toLowerCase().trim()) {
@@ -3794,6 +3926,62 @@ async function startServer() {
         params.push(externalUserId);
       }
 
+      let syncedPlanId = targetUser.external_plan_id || null;
+      let syncedPlanName = targetUser.external_plan_name || null;
+      let syncedFlipbooksLimit = userFlipbooksLimit(targetUser);
+      let syncedEditPdfDirectly = Boolean(targetUser.edit_pdf_directly);
+
+      if (hasPlanPayload(req.body)) {
+        const extracted = extractSsoPlan(req.body);
+        const nextPlanId = extracted.planId ?? syncedPlanId;
+        const nextPlanName = extracted.planName ?? syncedPlanName;
+        const nextLimit = extracted.hasExplicitLimit || extracted.planName
+          ? extracted.flipbooksLimit
+          : syncedFlipbooksLimit;
+        const hasEditFlag =
+          req.body?.edit_pdf_directly !== undefined ||
+          req.body?.editPdfDirectly !== undefined ||
+          req.body?.flipbook_entitlements !== undefined ||
+          req.body?.flipbookEntitlements !== undefined ||
+          req.body?.plan?.settings?.edit_pdf_directly !== undefined;
+        const nextEditPdfDirectly = hasEditFlag ? extracted.editPdfDirectly : syncedEditPdfDirectly;
+        const nextEntitlementsJson = extracted.entitlementsJson ?? targetUser.flipbook_entitlements_json ?? null;
+
+        if (
+          targetUser.auth_source !== "seamlessqrcode" ||
+          (targetUser.external_plan_id || null) !== nextPlanId ||
+          (targetUser.external_plan_name || null) !== nextPlanName ||
+          userFlipbooksLimit(targetUser) !== nextLimit ||
+          Boolean(targetUser.edit_pdf_directly) !== nextEditPdfDirectly ||
+          (targetUser.flipbook_entitlements_json || null) !== nextEntitlementsJson
+        ) {
+          updates.push(
+            "auth_source = ?",
+            "external_plan_id = ?",
+            "external_plan_name = ?",
+            "flipbooks_limit = ?",
+            "max_flipbooks = ?",
+            "edit_pdf_directly = ?",
+            "flipbook_entitlements_json = ?"
+          );
+          params.push(
+            "seamlessqrcode",
+            nextPlanId,
+            nextPlanName,
+            nextLimit,
+            nextLimit,
+            nextEditPdfDirectly ? 1 : 0,
+            nextEntitlementsJson
+          );
+          planChanged = true;
+        }
+
+        syncedPlanId = nextPlanId;
+        syncedPlanName = nextPlanName;
+        syncedFlipbooksLimit = nextLimit;
+        syncedEditPdfDirectly = nextEditPdfDirectly;
+      }
+
       if (updates.length > 0) {
         updates.push("plan_synced_at = NOW()");
         params.push(targetUser.id);
@@ -3809,6 +3997,9 @@ async function startServer() {
           });
           console.log(`[Sync] Updated email for user #${targetUser.id}: ${previousEmail} -> ${newEmail}`);
         }
+        if (planChanged) {
+          console.log(`[Sync] Updated plan for user #${targetUser.id}: plan=${syncedPlanName || syncedPlanId || "custom"}, flipbooks_limit=${syncedFlipbooksLimit === null ? "unlimited" : syncedFlipbooksLimit}`);
+        }
       }
 
       res.json({
@@ -3818,12 +4009,96 @@ async function startServer() {
           id: targetUser.id,
           email: newEmail || targetUser.email,
           previousEmail: emailChanged ? previousEmail : undefined,
-          externalUserId: externalUserId || targetUser.external_user_id
+          externalUserId: externalUserId || targetUser.external_user_id,
+          planId: syncedPlanId,
+          planName: syncedPlanName,
+          flipbooksLimit: syncedFlipbooksLimit,
+          maxFlipbooks: syncedFlipbooksLimit,
+          editPdfDirectly: syncedEditPdfDirectly
         }
       });
     } catch (err: any) {
       console.error("[Sync] User email sync error:", err);
       res.status(500).json({ error: "Failed to sync user: " + err.message });
+    }
+  });
+
+  // Bulk plan limit sync endpoint when a plan's flipbook allowance changes in app.seamlessqrcode.com
+  app.post(["/admin-api/sso/sync-plan", "/api/external/plan-sync"], async (req, res) => {
+    if (!fs.existsSync(CONFIG_PATH)) {
+      return res.status(400).json({ error: "App not configured" });
+    }
+    const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
+    const authHeader = req.header("Authorization");
+    const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : (req.header("x-app-api-key") || null);
+
+    if (!token || token !== config.appApiKey) {
+      return res.status(401).json({ error: "Unauthorized: Invalid API key" });
+    }
+
+    const db = await getPool();
+    if (!db) return res.status(500).json({ error: "Database not connected" });
+
+    const extracted = extractSsoPlan(req.body);
+    if (!extracted.planId && !extracted.planName) {
+      return res.status(400).json({ error: "planId or planName is required" });
+    }
+
+    try {
+      const updates: string[] = [
+        "flipbooks_limit = ?",
+        "max_flipbooks = ?",
+        "plan_synced_at = NOW()"
+      ];
+      const updateParams: any[] = [extracted.flipbooksLimit, extracted.flipbooksLimit];
+
+      if (extracted.planName) {
+        updates.push("external_plan_name = ?");
+        updateParams.push(extracted.planName);
+      }
+      if (
+        req.body?.edit_pdf_directly !== undefined ||
+        req.body?.editPdfDirectly !== undefined ||
+        req.body?.flipbook_entitlements !== undefined ||
+        req.body?.flipbookEntitlements !== undefined
+      ) {
+        updates.push("edit_pdf_directly = ?");
+        updateParams.push(extracted.editPdfDirectly ? 1 : 0);
+      }
+      if (extracted.entitlementsJson) {
+        updates.push("flipbook_entitlements_json = ?");
+        updateParams.push(extracted.entitlementsJson);
+      }
+
+      let whereClause = "";
+      let whereParams: any[] = [];
+      if (extracted.planId && extracted.planName) {
+        whereClause = "WHERE external_plan_id = ? OR LOWER(TRIM(external_plan_name)) = ?";
+        whereParams = [extracted.planId, extracted.planName.toLowerCase()];
+      } else if (extracted.planId) {
+        whereClause = "WHERE external_plan_id = ?";
+        whereParams = [extracted.planId];
+      } else {
+        whereClause = "WHERE LOWER(TRIM(external_plan_name)) = ?";
+        whereParams = [extracted.planName!.toLowerCase()];
+      }
+
+      const [result]: any = await db.execute(
+        `UPDATE users SET ${updates.join(", ")} ${whereClause}`,
+        [...updateParams, ...whereParams]
+      );
+
+      res.json({
+        success: true,
+        updatedUsers: Number(result?.affectedRows || 0),
+        planId: extracted.planId,
+        planName: extracted.planName,
+        flipbooksLimit: extracted.flipbooksLimit,
+        maxFlipbooks: extracted.flipbooksLimit
+      });
+    } catch (err: any) {
+      console.error("[Sync] Plan sync error:", err);
+      res.status(500).json({ error: "Failed to sync plan: " + err.message });
     }
   });
 
@@ -3976,20 +4251,20 @@ async function startServer() {
         });
       }
 
-      const maxFlipbooks = owner.flipbooks_limit ?? null;
+      const maxFlipbooks = userFlipbooksLimit(owner);
       if (maxFlipbooks !== null) {
         const [countRows]: any = await db.execute(
           "SELECT COUNT(*) AS count FROM flipbooks WHERE user_id = ?",
           [uId]
         );
         const currentCount = Number(countRows?.[0]?.count || 0);
-        if (currentCount >= Number(maxFlipbooks)) {
+        if (currentCount >= maxFlipbooks) {
           return res.status(403).json({
-            error: `Your ${owner.external_plan_name || "current"} plan allows up to ${maxFlipbooks} flipbook${Number(maxFlipbooks) === 1 ? "" : "s"}. Upgrade in Seamless QR Code to create more flipbooks.`,
+            error: `Your ${owner.external_plan_name || "current"} plan allows up to ${maxFlipbooks} flipbook${maxFlipbooks === 1 ? "" : "s"}. Upgrade in Seamless QR Code to create more flipbooks.`,
             code: "PLAN_LIMIT_REACHED",
             currentFlipbooks: currentCount,
-            maxFlipbooks: Number(maxFlipbooks),
-            flipbooksLimit: Number(maxFlipbooks),
+            maxFlipbooks,
+            flipbooksLimit: maxFlipbooks,
             planName: owner.external_plan_name || null,
             authSource: owner.auth_source || null
           });

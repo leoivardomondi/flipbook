@@ -430,9 +430,10 @@ const isAdminRole = (role?: string) => role === 'admin' || role === 'superadmin'
 const formatRole = (role?: string) => role === 'superadmin' ? 'Superadmin' : role === 'admin' ? 'Admin' : 'User';
 const getUserFlipbookLimit = (account?: AppUser | null) => {
   const rawLimit = account?.flipbooksLimit ?? account?.maxFlipbooks ?? null;
-  if (rawLimit === null || rawLimit === undefined) return null;
+  if (rawLimit === null || rawLimit === undefined || String(rawLimit).trim() === '') return null;
   const parsed = Number(rawLimit);
-  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : null;
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return Math.floor(parsed);
 };
 const canUserEditPdfDirectly = (account?: AppUser | null) =>
   Boolean(account?.impersonated) ||
@@ -2487,18 +2488,18 @@ function AppContent() {
     }
   };
 
-  // Fetch flipbooks when view changes to dashboard
+  // Fetch flipbooks (and latest synced plan/limit) when view changes to dashboard
   useEffect(() => {
-    if (view === 'dashboard' && user) {
+    if (view === 'dashboard' && user?.id) {
       fetchFlipbooks(user.id);
     }
-  }, [view, user]);
+  }, [view, user?.id]);
 
   useEffect(() => {
     if (view === 'admin' && isAdminRole(user?.role)) {
       fetchAdminData();
     }
-  }, [view, user]);
+  }, [view, user?.id, user?.role]);
 
   useEffect(() => {
     if (!isConfigured) return;
@@ -2604,7 +2605,10 @@ function AppContent() {
   const fetchFlipbooks = async (userId: number) => {
     console.log("Fetching flipbooks for user:", userId);
     try {
-      const res = await fetch(`/api/flipbooks?userId=${userId}`);
+      const [res, meRes] = await Promise.all([
+        fetch(`/api/flipbooks?userId=${userId}`),
+        fetch(`/api/auth/me?userId=${userId}`).catch(() => null)
+      ]);
       if (!res.ok) {
         const errText = await res.text();
         throw new Error(`HTTP error! status: ${res.status}, body: ${errText}`);
@@ -2612,6 +2616,45 @@ function AppContent() {
       const data = await res.json();
       console.log(`Fetched ${data.length} flipbooks:`, data);
       setFlipbooks(data);
+
+      if (meRes && meRes.ok) {
+        const fresh = await meRes.json().catch(() => null);
+        if (fresh && Number(fresh.id) === Number(userId)) {
+          setUser((prev) => {
+            if (!prev || Number(prev.id) !== Number(userId)) return prev;
+            const nextLimit = fresh.flipbooksLimit ?? fresh.maxFlipbooks ?? null;
+            const nextPlanId = fresh.planId ?? null;
+            const nextPlanName = fresh.planName ?? null;
+            const nextEditPdfDirectly = prev.impersonated ? true : Boolean(fresh.editPdfDirectly);
+            const nextEmail = fresh.email || prev.email;
+            const nextName = fresh.name ?? prev.name;
+            const nextAuthSource = fresh.authSource ?? prev.authSource;
+
+            const changed =
+              (prev.flipbooksLimit ?? null) !== nextLimit ||
+              (prev.maxFlipbooks ?? null) !== nextLimit ||
+              (prev.planId ?? null) !== nextPlanId ||
+              (prev.planName ?? null) !== nextPlanName ||
+              Boolean(prev.editPdfDirectly) !== nextEditPdfDirectly ||
+              prev.email !== nextEmail ||
+              (prev.name ?? '') !== (nextName ?? '') ||
+              (prev.authSource ?? null) !== (nextAuthSource ?? null);
+
+            if (!changed) return prev;
+            return {
+              ...prev,
+              email: nextEmail,
+              name: nextName,
+              authSource: nextAuthSource,
+              planId: nextPlanId,
+              planName: nextPlanName,
+              flipbooksLimit: nextLimit,
+              maxFlipbooks: nextLimit,
+              editPdfDirectly: nextEditPdfDirectly
+            };
+          });
+        }
+      }
     } catch (err) {
       console.error("Fetch flipbooks error:", err);
       // Don't alert here to avoid spamming the user, but log it
@@ -6929,7 +6972,27 @@ function AppContent() {
                           </span>
                         </td>
                         <td className="px-6 py-4">
-                          <span className="text-xs text-slate-600">{u.flipbook_count || 0}</span>
+                          <div className="flex flex-col gap-0.5">
+                            {(() => {
+                              const rawUserLimit = u.flipbooks_limit ?? u.max_flipbooks;
+                              const userLimit =
+                                rawUserLimit !== null && rawUserLimit !== undefined && rawUserLimit !== '' && Number(rawUserLimit) >= 0
+                                  ? Math.floor(Number(rawUserLimit))
+                                  : null;
+                              return (
+                                <>
+                                  <span className="text-xs font-semibold text-slate-700">
+                                    {u.flipbook_count || 0}{userLimit !== null ? ` / ${userLimit}` : ''}
+                                  </span>
+                                  {(u.external_plan_name || userLimit !== null) && (
+                                    <span className="text-[10px] text-slate-400 truncate max-w-[140px]">
+                                      {u.external_plan_name || 'Synced'} {userLimit === null ? '(Unlimited)' : `(Max ${userLimit})`}
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            })()}
+                          </div>
                         </td>
                         <td className="px-6 py-4">
                           <span className="text-xs text-slate-400">
